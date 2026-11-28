@@ -741,8 +741,12 @@ function cardBody(note) {
       const rawIndent = rawLine.slice(0, rawLine.length - rawLine.trimStart().length);
       const indentLevel = Math.floor(rawIndent.replace(/\t/g, '  ').length / 2);
       const indent = '    '.repeat(indentLevel);
-      const text = /^\d/.test(list[1]) ? `${list[1].replace(/[.、)]$/u, '')}、 ${list[2].trim()}` : list[2].trim();
-      append(`${indent}- ${text}`);
+      const text = list[2].trim();
+      if (/^\d+$/.test(list[1].replace(/[.、)]$/u, ''))) {
+        append(`${indent}${list[1].replace(/[.、)]$/u, '')}. ${text}`);
+      } else {
+        append(`${indent}- ${text}`);
+      }
       inList = true;
       pendingBreaks = 0;
     } else {

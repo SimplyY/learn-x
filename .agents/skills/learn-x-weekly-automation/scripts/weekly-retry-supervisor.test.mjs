@@ -1553,10 +1553,14 @@ test("manual Flomo refresh uses the supervisor lock and attempt token without re
 });
 
 test("Flomo automation exposes one-attempt flags and passes a fresh invocation UUID to its collector", async (t) => {
+  assert.throws(() => parseArgs(["--single-attempt"]), /single-attempt-requires-automation-run-id/);
+  assert.throws(() => parseArgs(["--single-attempt", "--automation-run-id", "2026-02-30"]), /automation-run-id-must-be-a-valid-shanghai-date/);
   const parsed = parseArgs(["--week", "2026-W40", "--mode", "manual", "--source", "flomo", "--single-attempt",
-    "--automation-id", "learn-x-flomo-00-10", "--skip-prepare", "--skip-flomo-review-import", "--max-duration-ms", "1920000"]);
+    "--automation-id", "learn-x-flomo-00-10", "--automation-run-id", "2026-10-05",
+    "--skip-prepare", "--skip-flomo-review-import", "--max-duration-ms", "1920000"]);
   assert.equal(parsed.singleAttempt, true);
   assert.equal(parsed.automationId, "learn-x-flomo-00-10");
+  assert.equal(parsed.automationRunId, "2026-10-05");
   assert.equal(parsed.skipPreparation, true);
   assert.equal(parsed.skipFlomoReviewImport, true);
   assert.equal(parsed.maxDurationMs, 1_920_000);
@@ -1575,6 +1579,7 @@ test("Flomo automation exposes one-attempt flags and passes a fresh invocation U
   const starts = state.diagnostics.filter((entry) => entry.step === "source-collection" && entry.sourceId === "flomo" && entry.outcome === "started");
   assert.equal(starts.length, 1);
   assert.match(starts[0].invocationId, /^[0-9a-f-]{36}$/i);
+  assert.equal(starts[0].automationRunId, "2026-10-05");
   assert.equal(state.sources.flomo.lastInvocationId, starts[0].invocationId);
   assert.equal(state.sources.flomo.lastAutomationId, "learn-x-flomo-00-10");
   assert.equal(state.sources.flomo.lastSnapshot.snapshotId, "snapshot-one-shot");
@@ -1835,6 +1840,91 @@ test("a new Flomo automation refreshes a pre-existing ready source but deduplica
   assert.equal(calls, 1, "the same automation must stop after its own successful scan");
 });
 
+test("Flomo automation starts a fresh full scan for the next daily run in the same ISO week", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-retry-flomo-next-daily-run-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const week = "2026-W44";
+  const automationId = "learn-x-flomo-00-10";
+  const weekRoot = path.join(root, "03_input/weekly", week);
+  await mkdir(weekRoot, { recursive: true });
+  const legacyState = createWeeklyRetryState(week);
+  const previousAttemptAt = "2026-10-25T00:11:00+08:00";
+  Object.assign(legacyState.sources.flomo, {
+    status: "succeeded", attempts: 1, lastAttemptAt: previousAttemptAt, lastSuccessAt: previousAttemptAt,
+    lastAutomationId: automationId, automationAttemptCounts: { [automationId]: 1 }
+  });
+  delete legacyState.sources.flomo.automationRunLedgerVersion;
+  delete legacyState.sources.flomo.lastAutomationRunId;
+  delete legacyState.sources.flomo.automationRunAttempts;
+  legacyState.diagnostics = [
+    { at: previousAttemptAt, step: "source-collection", sourceId: "flomo", automationId, outcome: "started" },
+    { at: previousAttemptAt, step: "source-collection", sourceId: "flomo", automationId, outcome: "succeeded" }
+  ];
+  await writeFile(path.join(weekRoot, "_weekly-retry-state.json"), `${JSON.stringify(legacyState)}\n`);
+  let current = Date.parse("2026-10-26T00:10:00+08:00");
+  let automationRunId = "2026-10-26";
+  let scheduledAt = "2026-10-26T00:10:00+08:00";
+  let calls = 0;
+  const options = {
+    week, mode: "manual", sourceId: "flomo", singleAttempt: true, skipPreparation: true,
+    skipFlomoReviewImport: true, automationId, automationRunId, scheduledAt,
+    repoRoot: root, maxDurationMs: 60_000, now: () => current, readOutcome: async () => null,
+    runSource: async () => {
+      calls += 1;
+      return { status: "ready", count: 18, snapshotId: `daily-${calls}`, capturedAt: new Date(current).toISOString() };
+    },
+  };
+
+  const first = await runWeeklyRetrySupervisor(options);
+  assert.equal(first.sources.flomo.status, "succeeded");
+  const replay = await runWeeklyRetrySupervisor(options);
+  const replayState = JSON.parse(await readFile(replay.statePath, "utf8"));
+  assert.equal(replayState.diagnostics.at(-1).outcome, "flomo-already-succeeded");
+  assert.equal(calls, 1, "replaying one daily run must not repeat its successful full scan");
+
+  current += 24 * 60 * 60_000;
+  automationRunId = "2026-10-27";
+  scheduledAt = "2026-10-27T00:10:00+08:00";
+  const nextDailyRun = await runWeeklyRetrySupervisor({ ...options, automationRunId, scheduledAt });
+  const state = JSON.parse(await readFile(nextDailyRun.statePath, "utf8"));
+  assert.equal(nextDailyRun.sources.flomo.status, "succeeded");
+  assert.equal(calls, 2, "a different daily run must refresh the full library even though the week already succeeded");
+  assert.equal(state.sources.flomo.automationRunAttempts[automationId]["2026-10-26"].attempts, 1);
+  assert.equal(state.sources.flomo.automationRunAttempts[automationId]["2026-10-27"].attempts, 1);
+});
+
+test("Flomo retry keeps its original daily run ID when the retry crosses Shanghai midnight", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-retry-flomo-run-id-midnight-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const week = "2026-W44";
+  const automationId = "learn-x-flomo-00-10";
+  const automationRunId = "2026-10-26";
+  let current = Date.parse("2026-10-26T23:50:00+08:00");
+  let calls = 0;
+  const options = {
+    week, mode: "manual", sourceId: "flomo", singleAttempt: true, skipPreparation: true,
+    skipFlomoReviewImport: true, automationId, automationRunId,
+    scheduledAt: "2026-10-26T00:10:00+08:00", repoRoot: root, maxDurationMs: 60_000,
+    now: () => current, readOutcome: async () => null,
+    runSource: async () => {
+      calls += 1;
+      return calls === 1 ? { status: "failed", error: "ECONNRESET" }
+        : { status: "ready", count: 18, snapshotId: "midnight-retry", capturedAt: new Date(current).toISOString() };
+    },
+  };
+  const first = await runWeeklyRetrySupervisor(options);
+  assert.equal(first.sources.flomo.status, "failed");
+  const firstState = JSON.parse(await readFile(first.statePath, "utf8"));
+  current = Date.parse(firstState.sources.flomo.nextRetryAt);
+  const retry = await runWeeklyRetrySupervisor({ ...options, scheduledAt: new Date(current).toISOString() });
+  const state = JSON.parse(await readFile(retry.statePath, "utf8"));
+  assert.equal(retry.sources.flomo.status, "succeeded");
+  assert.equal(calls, 2);
+  assert.equal(state.sources.flomo.automationRunAttempts[automationId][automationRunId].attempts, 2);
+  assert.equal(state.sources.flomo.automationRunAttempts[automationId][automationRunId].status, "succeeded");
+  assert.equal(state.sources.flomo.automationRunAttempts[automationId]["2026-10-27"], undefined);
+});
+
 test("Flomo single-attempt runner waits twenty minutes from failure completion before retrying", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-retry-flomo-minimum-gap-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1907,6 +1997,13 @@ test("Flomo single-attempt runner stops on login or user-control failures and ca
   assert.equal(cappedState.diagnostics.at(-1).outcome, "flomo-automation-attempt-limit-reached");
   assert.equal(calls, 3);
 
+  current += 24 * 60 * 60_000;
+  const followingDay = await runWeeklyRetrySupervisor(options);
+  const followingDayState = JSON.parse(await readFile(followingDay.statePath, "utf8"));
+  assert.equal(followingDay.sources.flomo.status, "failed");
+  assert.equal(calls, 4, "the three-start limit resets for the next daily run in the same ISO week");
+  assert.equal(followingDayState.sources.flomo.automationRunAttempts[automationId]["2026-10-06"].attempts, 1);
+
   const blockedRoot = await mkdtemp(path.join(os.tmpdir(), "learn-x-retry-flomo-human-stop-"));
   t.after(() => rm(blockedRoot, { recursive: true, force: true }));
   let blockedCalls = 0;
@@ -1929,6 +2026,7 @@ test("Flomo automation attempt budget survives diagnostic-log truncation before 
   const weekRoot = path.join(root, "03_input/weekly", week);
   await mkdir(weekRoot, { recursive: true });
   const state = createWeeklyRetryState(week);
+  state.sources.flomo.automationRunAttempts[automationId] = { "2026-10-05": { attempts: 3, status: "failed" } };
   Object.assign(state.sources.flomo, {
     status: "failed", attempts: 3, lastErrorClass: "network-transient", lastErrorSignal: "ECONNRESET",
     lastFailureAt: new Date(current - 60 * 60_000).toISOString(), nextRetryAt: new Date(current - 40 * 60_000).toISOString(),
@@ -1966,6 +2064,9 @@ test("Flomo legacy state with a full truncated log and no counter fails closed",
   const weekRoot = path.join(root, "03_input/weekly", week);
   await mkdir(weekRoot, { recursive: true });
   const state = createWeeklyRetryState(week);
+  delete state.sources.flomo.automationRunLedgerVersion;
+  delete state.sources.flomo.lastAutomationRunId;
+  delete state.sources.flomo.automationRunAttempts;
   delete state.sources.flomo.automationAttemptCounts;
   Object.assign(state.sources.flomo, { status: "failed", attempts: 3, lastErrorClass: "network-transient",
     lastFailureAt: new Date(current - 60 * 60_000).toISOString(), nextRetryAt: new Date(current - 40 * 60_000).toISOString(),
@@ -1995,6 +2096,9 @@ test("Flomo legacy state with another automation counter and no current key fail
   const weekRoot = path.join(root, "03_input/weekly", week);
   await mkdir(weekRoot, { recursive: true });
   const state = createWeeklyRetryState(week);
+  delete state.sources.flomo.automationRunLedgerVersion;
+  delete state.sources.flomo.lastAutomationRunId;
+  delete state.sources.flomo.automationRunAttempts;
   Object.assign(state.sources.flomo, { status: "failed", attempts: 3, lastErrorClass: "network-transient",
     lastFailureAt: new Date(current - 60 * 60_000).toISOString(), nextRetryAt: new Date(current - 40 * 60_000).toISOString(),
     lastAutomationId: null, automationAttemptCounts: { "other-automation": 1 } });
@@ -2014,7 +2118,7 @@ test("Flomo legacy state with another automation counter and no current key fail
   assert.equal(persisted.diagnostics.at(-1).outcome, "flomo-automation-attempt-limit-reached");
 });
 
-test("Flomo automation trusts an existing counter when a full log still contains one retry slot", async (t) => {
+test("Flomo automation trusts the daily ledger when a full log still contains one retry slot", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-retry-flomo-persisted-budget-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const week = "2026-W40";
@@ -2023,6 +2127,7 @@ test("Flomo automation trusts an existing counter when a full log still contains
   const weekRoot = path.join(root, "03_input/weekly", week);
   await mkdir(weekRoot, { recursive: true });
   const state = createWeeklyRetryState(week);
+  state.sources.flomo.automationRunAttempts[automationId] = { "2026-10-05": { attempts: 2, status: "failed" } };
   Object.assign(state.sources.flomo, { status: "failed", attempts: 2, lastErrorClass: "network-transient",
     lastFailureAt: new Date(current - 60 * 60_000).toISOString(), nextRetryAt: new Date(current - 40 * 60_000).toISOString(),
     lastAutomationId: automationId, automationAttemptCounts: { [automationId]: 2 } });
@@ -2091,6 +2196,11 @@ test("the 05:00 initial run consumes a successful 00:10 Flomo result without res
   assert.equal(at0700.sources.flomo.status, "succeeded");
   assert.equal(at0700.sources.flomo.rescueUsed, true);
   assert.equal(rescueCalls, 2, "the 07:00 rescue performs one source recovery scan");
+  const replayAfterRescue = await runWeeklyRetrySupervisor(failedOptions);
+  const rescuedState = JSON.parse(await readFile(replayAfterRescue.statePath, "utf8"));
+  assert.equal(rescuedState.sources.flomo.automationRunAttempts[automationId]["2026-10-05"].status, "succeeded");
+  assert.equal(rescuedState.diagnostics.at(-1).outcome, "flomo-already-succeeded");
+  assert.equal(rescueCalls, 2, "a same-day replay recognizes the successful 07:00 rescue");
 });
 
 test("a busy review store lock makes Flomo guard begin retryable without starting the collector", async (t) => {

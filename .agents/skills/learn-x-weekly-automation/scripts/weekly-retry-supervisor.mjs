@@ -23,6 +23,7 @@ const FLOMO_RETRY_GAP_MS = 10 * 60_000;
 const FLOMO_AUTOMATION_RETRY_GAP_MS = 20 * 60_000;
 const MAX_AUTOMATIC_RETRY_AFTER_MS = 30 * 24 * 60 * 60_000;
 const FLOMO_AUTOMATION_MAX_ATTEMPTS = 3;
+const SHANGHAI_UTC_OFFSET_MS = 8 * 60 * 60_000;
 const AI_UNCERTAIN_RESUBMIT_AFTER_MS = 20 * 60_000;
 const AI_REPLACEMENT_PROCESS_BUDGET_MS = 5 * 60_000;
 const AI_REPLACEMENT_OBSERVATION_MS = 20 * 60_000;
@@ -48,6 +49,72 @@ const AI_TERMINAL_OBSERVATION_REASONS = new Set([
   "confirmed-ai-md-changed", "confirmed-ai-md-missing",
 ]);
 const BRIDGE_RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function shanghaiDateKey(value) {
+  const epoch = typeof value === "number" ? value : Date.parse(value || "");
+  return Number.isFinite(epoch) ? new Date(epoch + SHANGHAI_UTC_OFFSET_MS).toISOString().slice(0, 10) : null;
+}
+
+function isValidFlomoAutomationRunId(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const epoch = Date.parse(`${value}T00:00:00+08:00`);
+  return Number.isFinite(epoch) && shanghaiDateKey(epoch) === value;
+}
+
+function ensureFlomoAutomationRunRecord(entry, automationId, automationRunId) {
+  if (!Object.hasOwn(entry, "automationRunAttempts")) {
+    entry.automationRunAttempts = {};
+  }
+  if (!entry.automationRunAttempts || typeof entry.automationRunAttempts !== "object" || Array.isArray(entry.automationRunAttempts)) {
+    throw new Error("flomo-automation-run-state-invalid");
+  }
+  if (!Object.hasOwn(entry.automationRunAttempts, automationId)) {
+    entry.automationRunAttempts[automationId] = {};
+  }
+  const records = entry.automationRunAttempts[automationId];
+  if (!records || typeof records !== "object" || Array.isArray(records)) throw new Error("flomo-automation-run-state-invalid");
+  if (Object.hasOwn(records, automationRunId)) {
+    const record = records[automationRunId];
+    if (!record || typeof record !== "object" || Array.isArray(record)
+      || !Number.isSafeInteger(record.attempts) || record.attempts < 0
+      || !["pending", "running", "failed", "needs_review", "unavailable", "succeeded"].includes(record.status)) {
+      throw new Error("flomo-automation-run-state-invalid");
+    }
+    return { record, created: false };
+  }
+  records[automationRunId] = { attempts: 0, status: "pending" };
+  return { record: records[automationRunId], created: true };
+}
+
+function hydrateLegacyFlomoAutomationRun({ state, entry, automationId, automationRunId, record }) {
+  const belongsToRun = (item) => item.automationRunId === automationRunId
+    || (!item.automationRunId && shanghaiDateKey(item.at) === automationRunId);
+  const starts = state.diagnostics.filter((item) => item.step === "source-collection" && item.sourceId === "flomo"
+    && item.automationId === automationId && item.outcome === "started" && belongsToRun(item));
+  const lastAttemptMatches = entry.lastAutomationId === automationId
+    && shanghaiDateKey(entry.lastAttemptAt) === automationRunId;
+  const historyTruncatedMayHideAttempts = entry.automationRunLedgerVersion !== 1
+    && state.diagnostics.length >= LOG_LIMIT;
+  record.attempts = Math.min(FLOMO_AUTOMATION_MAX_ATTEMPTS, Math.max(starts.length, lastAttemptMatches ? 1 : 0,
+    historyTruncatedMayHideAttempts ? FLOMO_AUTOMATION_MAX_ATTEMPTS : 0));
+  if (lastAttemptMatches && record.attempts > 0) {
+    record.status = entry.status;
+    record.lastInvocationId = entry.lastInvocationId || null;
+    record.lastAttemptAt = entry.lastAttemptAt || null;
+    record.lastFinishedAt = entry.lastSuccessAt || entry.lastFailureAt || null;
+    record.lastErrorClass = entry.lastErrorClass || null;
+    entry.lastAutomationRunId = automationRunId;
+  }
+}
+
+function setFlomoAutomationRunStatus(entry, status, at, errorClass = null) {
+  if (!entry.lastAutomationId || !isValidFlomoAutomationRunId(entry.lastAutomationRunId)) return;
+  const { record } = ensureFlomoAutomationRunRecord(entry, entry.lastAutomationId, entry.lastAutomationRunId);
+  record.attempts = Math.max(Number(record.attempts) || 0, 1);
+  record.status = status;
+  record.lastFinishedAt = at;
+  record.lastErrorClass = errorClass || null;
+}
 
 async function weeklyAiManualFallback(repoRoot, weekRoot, week, sourceState, sidecar) {
   const matchingSidecar = sidecar?.targetWeek === week ? sidecar : null;
@@ -130,7 +197,12 @@ export function createWeeklyRetryState(week) {
       nextRetryAt: null, lastAttemptAt: null, lastSuccessAt: null,
       lastErrorClass: null, lastErrorSignal: null, sameErrorCount: 0,
       lastInvocationId: null, lastAutomationId: null, automationAttemptCounts: {},
-      ...(source.id === "flomo" ? { ywContextMirror: recordFlomoMirrorResult(null) } : {})
+      ...(source.id === "flomo" ? {
+        automationRunLedgerVersion: 1,
+        lastAutomationRunId: null,
+        automationRunAttempts: {},
+        ywContextMirror: recordFlomoMirrorResult(null)
+      } : {})
     }])),
     flomoReviewImport: null,
     pendingRecoveryEvents: [],
@@ -236,6 +308,7 @@ export async function runWeeklyRetrySupervisor({
   singleAttempt = false,
   skipPreparation = false,
   automationId = "",
+  automationRunId = "",
   scheduledAt = undefined,
   importFlomoReviews = runFlomoReviewImport,
   repoRoot = defaultRepoRoot,
@@ -250,6 +323,8 @@ export async function runWeeklyRetrySupervisor({
   const normalizedWeek = normalizeWeek(week);
   if (!["initial", "rescue", "manual", "recovery"].includes(mode)) throw new Error("mode must be initial, rescue, manual, or recovery");
   if (automationId && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(automationId)) throw new Error("automation-id-invalid");
+  if (automationRunId && !isValidFlomoAutomationRunId(automationRunId)) throw new Error("automation-run-id-must-be-a-valid-shanghai-date");
+  if (automationRunId && !singleAttempt) throw new Error("automation-run-id-requires-single-attempt");
   if (scheduledAt !== undefined && scheduledAt !== null
     && (typeof scheduledAt !== "string" || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(scheduledAt) || !Number.isFinite(Date.parse(scheduledAt)))) {
     throw new Error("scheduled-at-must-be-an-ISO-timestamp-with-timezone");
@@ -287,6 +362,9 @@ export async function runWeeklyRetrySupervisor({
   const startedAt = now();
   const actualStartedAt = new Date(startedAt).toISOString();
   const normalizedScheduledAt = scheduledAt ? new Date(Date.parse(scheduledAt)).toISOString() : undefined;
+  const normalizedAutomationRunId = singleAttempt
+    ? (automationRunId || shanghaiDateKey(normalizedScheduledAt || startedAt)) : automationRunId;
+  if (singleAttempt && !isValidFlomoAutomationRunId(normalizedAutomationRunId)) throw new Error("automation-run-id-must-be-a-valid-shanghai-date");
   const triggerDelayMs = normalizedScheduledAt ? startedAt - Date.parse(normalizedScheduledAt) : undefined;
   const executionId = randomUUID();
   const lockPath = path.join(weekRoot, LOCK_FILE);
@@ -407,7 +485,9 @@ export async function runWeeklyRetrySupervisor({
   };
   const event = (entry) => {
     const logged = entry.step === "source-collection" && entry.attemptKind
-      ? { ...entry, executionId, ...(automationId ? { automationId } : {}), problemRunId: state.sources[entry.sourceId]?.problemRunId || executionId,
+      ? { ...entry, executionId, ...(automationId ? { automationId } : {}),
+        ...(entry.sourceId === "flomo" && normalizedAutomationRunId ? { automationRunId: normalizedAutomationRunId } : {}),
+        problemRunId: state.sources[entry.sourceId]?.problemRunId || executionId,
         recoveryLayer: recoveryLayerForAttempt(entry.attemptKind) || 1 }
       : entry;
     state.diagnostics.push({ at: new Date(now()).toISOString(), ...logged });
@@ -461,7 +541,8 @@ export async function runWeeklyRetrySupervisor({
     return preparationQueue;
   } : undefined;
   const sourceContext = () => {
-    const context = { state, now, sleep, runSource, readOutcome, save, event, mode, week: normalizedWeek, repoRoot, automationId, singleAttempt,
+    const context = { state, now, sleep, runSource, readOutcome, save, event, mode, week: normalizedWeek, repoRoot, automationId,
+      automationRunId: normalizedAutomationRunId, singleAttempt,
       enableFlomoReviewImport, importFlomoReviews, executionId,
       recoveryActionCode, expectedSourceVersion,
       maxDurationMs, prepareAfterSuccess, drainPreparation: () => preparationQueue, resubmitUncertainAi,
@@ -489,18 +570,12 @@ export async function runWeeklyRetrySupervisor({
     }
     state ||= createWeeklyRetryState(normalizedWeek);
     state.pendingRecoveryEvents = Array.isArray(state.pendingRecoveryEvents) ? state.pendingRecoveryEvents : [];
-    event({
-      step: "supervisor-invocation",
-      executionId,
-      mode,
-      ...(automationId ? { automationId } : {}),
-      actualStartedAt,
-      ...(normalizedScheduledAt ? { scheduledAt: normalizedScheduledAt, triggerDelayMs } : {}),
-      waitAttribution: lockWaitMs > 0 ? "supervisor-lock" : "none-observed",
-      queuedMs: lockWaitMs,
-    });
     if (singleAttempt) {
       const flomo = state.sources.flomo;
+      const { record, created } = ensureFlomoAutomationRunRecord(flomo, automationId, normalizedAutomationRunId);
+      if (created) hydrateLegacyFlomoAutomationRun({ state, entry: flomo, automationId,
+        automationRunId: normalizedAutomationRunId, record });
+      flomo.automationRunLedgerVersion = 1;
       const hasPersistentCounts = flomo.automationAttemptCounts && typeof flomo.automationAttemptCounts === "object"
         && !Array.isArray(flomo.automationAttemptCounts);
       const counts = hasPersistentCounts ? flomo.automationAttemptCounts : {};
@@ -513,6 +588,17 @@ export async function runWeeklyRetrySupervisor({
         truncatedHistoryMayHideAttempts ? FLOMO_AUTOMATION_MAX_ATTEMPTS : 0);
       flomo.automationAttemptCounts = counts;
     }
+    event({
+      step: "supervisor-invocation",
+      executionId,
+      mode,
+      ...(automationId ? { automationId } : {}),
+      ...(normalizedAutomationRunId ? { automationRunId: normalizedAutomationRunId } : {}),
+      actualStartedAt,
+      ...(normalizedScheduledAt ? { scheduledAt: normalizedScheduledAt, triggerDelayMs } : {}),
+      waitAttribution: lockWaitMs > 0 ? "supervisor-lock" : "none-observed",
+      queuedMs: lockWaitMs,
+    });
     for (const pending of [...state.pendingRecoveryEvents]) queueRecoveryWrite(pending);
     await reconcileInterruptedRuns(state, { now: now(), mode, event, readOutcome, weekRoot, repoRoot });
     if (mode !== "recovery") await absorbCurrentSuccesses(state, { readOutcome, now: now(), event });
@@ -616,18 +702,19 @@ export async function runWeeklyRetrySupervisor({
 
     if (mode === "manual" && singleAttempt) {
       const source = selectedSources[0], entry = state.sources[source.id];
-      const completedAttempts = Number(entry.automationAttemptCounts?.[automationId]) || 0;
+      const currentAutomationRun = entry.automationRunAttempts?.[automationId]?.[normalizedAutomationRunId]
+        || { attempts: 0, status: "pending" };
+      const runAttempts = Number(currentAutomationRun.attempts) || 0;
       let skipped = null;
       let retryAt = null;
-      const succeededByThisAutomation = entry.status === "succeeded"
-        && completedAttempts > 0 && entry.lastAutomationId === automationId;
+      const succeededByThisAutomation = currentAutomationRun.status === "succeeded" && runAttempts > 0;
       if (succeededByThisAutomation) skipped = "flomo-already-succeeded";
       else if (["needs_review", "unavailable"].includes(entry.status)
         || ["permission-or-human-control", "local-execution-permission-denied", "manual-review-required"].includes(entry.lastErrorClass)) {
         skipped = "flomo-human-action-required";
       } else if (entry.status === "failed" && !isRetryableClass(entry.lastErrorClass)) {
         skipped = "flomo-failure-not-retryable";
-      } else if (completedAttempts >= FLOMO_AUTOMATION_MAX_ATTEMPTS) skipped = "flomo-automation-attempt-limit-reached";
+      } else if (runAttempts >= FLOMO_AUTOMATION_MAX_ATTEMPTS) skipped = "flomo-automation-attempt-limit-reached";
       else if (entry.status === "failed") {
         const minimumRetryAt = Date.parse(entry.lastFailureAt || "") + FLOMO_AUTOMATION_RETRY_GAP_MS;
         const persistedRetryAt = Date.parse(entry.nextRetryAt || "");
@@ -636,7 +723,7 @@ export async function runWeeklyRetrySupervisor({
         if (retryAt > now()) skipped = "flomo-retry-cooldown";
       }
       if (skipped) {
-        event({ step: "flomo-single-attempt", sourceId: "flomo", automationId, outcome: skipped,
+        event({ step: "flomo-single-attempt", sourceId: "flomo", automationId, automationRunId: normalizedAutomationRunId, outcome: skipped,
           ...(retryAt ? { nextRetryAt: new Date(retryAt).toISOString() } : {}), evidence: STATE_FILE });
         await save();
       } else {
@@ -1248,6 +1335,8 @@ async function runOneSource(source, kind, context) {
   const priorStatus = entry.status;
   const priorErrorSignal = entry.lastErrorSignal || "";
   const priorProblemRunId = entry.problemRunId || "";
+  const priorAutomationId = entry.lastAutomationId || "";
+  const priorAutomationRunId = entry.lastAutomationRunId || "";
   if ((context.remainingDurationMs?.() ?? context.maxDurationMs) <= 0) {
     context.event({ step: "source-collection", sourceId: source.id, attemptKind: kind, outcome: "skipped-deadline", evidence: STATE_FILE });
     await context.save();
@@ -1282,11 +1371,20 @@ async function runOneSource(source, kind, context) {
   if (invocationId) {
     entry.lastInvocationId = invocationId;
     entry.lastAutomationId = context.automationId || null;
+    entry.lastAutomationRunId = context.singleAttempt ? context.automationRunId : null;
     if (context.automationId) {
       if (!entry.automationAttemptCounts || typeof entry.automationAttemptCounts !== "object" || Array.isArray(entry.automationAttemptCounts)) {
         entry.automationAttemptCounts = {};
       }
       entry.automationAttemptCounts[context.automationId] = (Number(entry.automationAttemptCounts[context.automationId]) || 0) + 1;
+    }
+    if (context.singleAttempt && context.automationId && context.automationRunId) {
+      const { record } = ensureFlomoAutomationRunRecord(entry, context.automationId, context.automationRunId);
+      record.attempts = (Number(record.attempts) || 0) + 1;
+      record.status = "running";
+      record.lastInvocationId = invocationId;
+      record.lastAttemptAt = entry.lastAttemptAt;
+      record.lastErrorClass = null;
     }
   }
   if (attemptToken) {
@@ -1314,6 +1412,7 @@ async function runOneSource(source, kind, context) {
       attemptToken,
       invocationId,
       automationId: context.automationId,
+      automationRunId: context.automationRunId,
       resubmitUncertainAi: Boolean(context.resubmitUncertainAi && source.id === "ai"),
       automaticResubmit: Boolean(context.automaticResubmitAi && source.id === "ai"),
       weeklyAiLockToken: source.id === "ai" ? (context.weeklyAiLockToken || weeklyAiLock?.token) : undefined,
@@ -1421,6 +1520,21 @@ async function runOneSource(source, kind, context) {
   }
   if (classified.status !== "succeeded" && classified.status !== "needs_review") {
     entry.sameErrorCount = previousErrorClass === classified.errorClass ? entry.sameErrorCount + 1 : 1;
+  }
+  if (source.id === "flomo" && context.singleAttempt && context.automationId && context.automationRunId) {
+    const { record } = ensureFlomoAutomationRunRecord(entry, context.automationId, context.automationRunId);
+    record.status = classified.status;
+    record.lastFinishedAt = new Date(context.now()).toISOString();
+    record.lastErrorClass = classified.status === "succeeded" ? null : classified.errorClass;
+  } else if (source.id === "flomo" && kind === "rescue" && classified.status === "succeeded"
+    && priorAutomationId && isValidFlomoAutomationRunId(priorAutomationRunId)
+    && shanghaiDateKey(context.now()) === priorAutomationRunId) {
+    const record = entry.automationRunAttempts?.[priorAutomationId]?.[priorAutomationRunId];
+    if (record && Number(record.attempts) > 0 && record.status !== "succeeded") {
+      record.status = "succeeded";
+      record.lastFinishedAt = new Date(context.now()).toISOString();
+      record.lastErrorClass = null;
+    }
   }
   context.event({
     step: "source-collection", sourceId: source.id, attempt, attemptKind: kind,
@@ -1690,6 +1804,9 @@ async function absorbCurrentSuccesses(state, { readOutcome, now, event }) {
       entry.lastErrorClass = null;
       entry.lastErrorSignal = null;
       entry.problemRunId = null;
+      if (source.id === "flomo" && entry.lastAutomationId && isValidFlomoAutomationRunId(entry.lastAutomationRunId)) {
+        setFlomoAutomationRunStatus(entry, "succeeded", new Date(now).toISOString());
+      }
       event({ step: "source-check", sourceId: source.id, outcome: "already-succeeded", evidence: sourceStatusEvidence(source, current) });
     } else if (classified.status === "needs_review") {
       entry.status = "needs_review";
@@ -1734,6 +1851,7 @@ async function reconcileInterruptedRuns(state, { now, event, readOutcome, weekRo
         entry.lastFailureAt = new Date(now).toISOString();
         entry.nextRetryAt = new Date(now + failure.retryAfterMs).toISOString();
         entry.sameErrorCount = previousErrorClass === failure.errorClass ? entry.sameErrorCount + 1 : 1;
+        setFlomoAutomationRunStatus(entry, "failed", new Date(now).toISOString(), failure.errorClass);
         event({ step: "recovery", sourceId: source.id, outcome: "retry-scheduled", errorClass: failure.errorClass, nextRetryAt: entry.nextRetryAt, evidence: STATE_FILE });
         continue;
       }
@@ -1743,6 +1861,7 @@ async function reconcileInterruptedRuns(state, { now, event, readOutcome, weekRo
     entry.lastErrorClass = failure.errorClass;
     entry.lastFailureAt = new Date(now).toISOString();
     entry.nextRetryAt = new Date(now + failure.retryAfterMs).toISOString();
+    if (source.id === "flomo") setFlomoAutomationRunStatus(entry, "failed", new Date(now).toISOString(), failure.errorClass);
     event({ step: "recovery", sourceId: source.id, outcome: "retry-scheduled", errorClass: failure.errorClass, nextRetryAt: entry.nextRetryAt, evidence: STATE_FILE });
   }
 }
@@ -2068,10 +2187,14 @@ export function parseArgs(argv) {
   const maxDurationRaw = value("--max-duration-ms");
   const maxDurationMs = maxDurationRaw === undefined ? undefined : Number(maxDurationRaw);
   const scheduledAt = value("--scheduled-at");
+  const automationRunId = value("--automation-run-id", "");
+  if (automationRunId && !argv.includes("--single-attempt")) throw new Error("automation-run-id-requires-single-attempt");
   if (scheduledAt !== undefined
     && (typeof scheduledAt !== "string" || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(scheduledAt) || !Number.isFinite(Date.parse(scheduledAt)))) {
     throw new Error("scheduled-at-must-be-an-ISO-timestamp-with-timezone");
   }
+  if (automationRunId && !isValidFlomoAutomationRunId(automationRunId)) throw new Error("automation-run-id-must-be-a-valid-shanghai-date");
+  if (argv.includes("--single-attempt") && !automationRunId) throw new Error("single-attempt-requires-automation-run-id");
   if (maxDurationRaw !== undefined && (!Number.isSafeInteger(maxDurationMs) || maxDurationMs < 1 || maxDurationMs > 160 * 60_000)) {
     throw new Error("max-duration-ms-must-be-between-1-and-9600000");
   }
@@ -2082,6 +2205,7 @@ export function parseArgs(argv) {
     skipFlomoReviewImport: argv.includes("--skip-flomo-review-import"),
     skipAi: argv.includes("--skip-ai"),
     automationId: value("--automation-id", ""),
+    automationRunId,
     ...(scheduledAt ? { scheduledAt: new Date(Date.parse(scheduledAt)).toISOString() } : {}),
     ...(maxDurationMs !== undefined ? { maxDurationMs } : {}),
     resubmitUncertainAi: argv.includes("--resubmit-uncertain") && argv.includes("--confirm"),
