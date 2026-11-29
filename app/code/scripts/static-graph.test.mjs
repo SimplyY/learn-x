@@ -154,12 +154,13 @@ test("approved public Prompt snapshots are hash-checked and limited to the allow
       buildChatPackPromptPayload({ target: "public", publicChatPackSnapshots: snapshots })
     ]);
     for (const promptId of PUBLIC_CHATPACK_PROMPT_IDS) {
-      const enhancerId = promptId.slice("chatpack.".length);
-      const enhancer = graph.chatPackConfig.enhancers.find((item) => item.id === enhancerId);
-      assert.ok(enhancer, `${promptId} remains selectable`);
-      assert.equal(enhancer.managedPrompt, undefined, `${promptId} uses its approved static snapshot`);
-      assert.equal(prompts.enhancers[enhancerId], snapshots[promptId].content);
-      assert.equal(prompts.assets[enhancerId], undefined);
+      const id = promptId.slice("chatpack.".length);
+      const subtype = graph.chatPackConfig.dialogueTypes.flatMap((type) => type.subtypes).find((item) => item.id === `learning-insight.${id}`);
+      const item = subtype || graph.chatPackConfig.enhancers.find((enhancer) => enhancer.id === id);
+      assert.ok(item, `${promptId} remains selectable`);
+      assert.equal(item.managedPrompt, undefined, `${promptId} uses its approved static snapshot`);
+      assert.equal(subtype ? prompts.subtypes[subtype.id] : prompts.enhancers[id], snapshots[promptId].content);
+      assert.equal(prompts.assets[item.id], undefined);
     }
 
     const unapproved = JSON.parse(JSON.stringify(snapshotFile));

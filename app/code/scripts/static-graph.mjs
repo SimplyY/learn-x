@@ -63,6 +63,8 @@ const CUSTOM_CONTEXT_IGNORED_FILES = new Set(["AGENTS.md", "CONTEXT_MASTER.md"])
 const PROMPT_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const CHATPACK_PROMPT_ROOT = "02_prompts/chatpack";
 export const PUBLIC_CHATPACK_PROMPT_IDS = Object.freeze([
+  "chatpack.book-decode",
+  "chatpack.first-principles",
   "chatpack.munger-soul",
   "chatpack.one-step-deeper"
 ]);

@@ -21,6 +21,11 @@ const publicChatPackSnapshots = target === "public"
   ? await readPublicChatPackPromptSnapshots(process.env.LEARN_X_PUBLIC_CHATPACK_PROMPTS_FILE)
   : {};
 const graph = await buildGraphPayload({ includeContent: false, target, contextEnabled, publicChatPackSnapshots });
+if (target === "public" && process.env.LEARN_X_PUBLIC_CHATPACK_PROMPTS_FILE) {
+  const items = [...graph.chatPackConfig.dialogueTypes.flatMap((type) => type.subtypes), ...graph.chatPackConfig.enhancers];
+  const unavailable = items.filter((item) => item.managedPrompt?.unavailable);
+  if (unavailable.length) throw new Error(`Public Chat Pack snapshots missing: ${unavailable.map((item) => item.id).join(", ")}`);
+}
 const content = await buildContentPayload({ target, contextEnabled });
 const prompts = await buildChatPackPromptPayload({ target, publicChatPackSnapshots });
 const assetReferences = new Map();
