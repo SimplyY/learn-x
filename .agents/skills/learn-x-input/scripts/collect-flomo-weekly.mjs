@@ -14,6 +14,59 @@ const TIMEZONE = "Asia/Shanghai";
 const MAX_SCAN_STEPS = 1000;
 const MAX_MEMOS = 20_000;
 
+export function reconcileFlomoScanRecord(previous, incoming) {
+  if (!previous || !incoming) return null;
+  const canonicalText = (value) => String(value || "").normalize("NFC").replace(/\s+/gu, "");
+  const sameArray = (left, right) => JSON.stringify(Array.isArray(left) ? left : []) === JSON.stringify(Array.isArray(right) ? right : []);
+  if (previous.createdAt !== incoming.createdAt || previous.url !== incoming.url ||
+      previous.bodySourceText !== incoming.bodySourceText || canonicalText(previous.bodyText) !== canonicalText(incoming.bodyText) ||
+      !sameArray(previous.tags, incoming.tags)) return null;
+
+  const imageMap = (record) => {
+    const entries = Array.isArray(record.images) ? record.images : [];
+    const result = new Map();
+    for (const image of entries) {
+      if (!image || typeof image.url !== "string" || !image.url || !Number.isInteger(image.position) || image.position < 0) return null;
+      if (result.has(image.url) && result.get(image.url) !== image.position) return null;
+      result.set(image.url, image.position);
+    }
+    return result;
+  };
+  const previousImages = imageMap(previous);
+  const incomingImages = imageMap(incoming);
+  if (!previousImages || !incomingImages) return null;
+  for (const [url, position] of previousImages) {
+    if (incomingImages.has(url) && incomingImages.get(url) !== position) return null;
+  }
+  const previousCoversIncoming = [...incomingImages.keys()].every((url) => previousImages.has(url));
+  const incomingCoversPrevious = [...previousImages.keys()].every((url) => incomingImages.has(url));
+  if (!previousCoversIncoming && !incomingCoversPrevious) return null;
+
+  const previousImageCount = Number.isInteger(previous.imageCount) && previous.imageCount >= 0 ? previous.imageCount : previousImages.size;
+  const incomingImageCount = Number.isInteger(incoming.imageCount) && incoming.imageCount >= 0 ? incoming.imageCount : incomingImages.size;
+  if (incomingCoversPrevious && !previousCoversIncoming && incomingImageCount < previousImageCount) return null;
+  if (previousCoversIncoming && !incomingCoversPrevious && previousImageCount < incomingImageCount) return null;
+
+  const mergedImages = new Map(previousImages);
+  for (const [url, position] of incomingImages) mergedImages.set(url, position);
+  const images = [...mergedImages]
+    .sort((left, right) => left[1] - right[1] || left[0].localeCompare(right[0]))
+    .slice(0, 6)
+    .map(([url], position) => ({ url, position }));
+  const imageCount = Math.max(previousImageCount, incomingImageCount, mergedImages.size);
+  const result = { ...previous, isPinned: Boolean(previous.isPinned || incoming.isPinned) };
+  if (imageCount > 0) {
+    result.images = images;
+    result.imageCount = imageCount;
+    result.truncatedImageCount = Math.max(0, imageCount - images.length);
+  } else {
+    delete result.images;
+    delete result.imageCount;
+    delete result.truncatedImageCount;
+  }
+  return result;
+}
+
 export async function collectFlomoWeekly(options = {}) {
   const week = normalizeWeek(options.week || defaultWeeklyReviewWeek());
   const outputRoot = options.outputRoot || path.join(repoRoot, "03_input/weekly", week);
@@ -34,7 +87,7 @@ export async function collectFlomoWeekly(options = {}) {
       await atomicWrite(notesPath, content);
     }
 
-    const summary = `完整扫描 ${validated.range.start} 至 ${validated.range.endExclusive} 完成；下界已覆盖：是；${included.length} 条${included.length ? "" : "，确认无匹配"}（分页 ${validated.pageCount} 页）`;
+    const summary = `完整扫描 ${validated.range.start} 至 ${validated.range.endExclusive} 完成；扫描开始 ${validated.scanStartedAt}；下界已覆盖：是；${included.length} 条${included.length ? "" : "，确认无匹配"}（分页 ${validated.pageCount} 页）`;
     await updateWeeklySourceStatus({
       weekRoot: outputRoot,
       week,
@@ -273,7 +326,7 @@ export async function publishFlomoSnapshotWeek(snapshot, { week, repoRoot: root 
   const gapSummary = omittedCount
     ? `；全库计数 ${snapshot.totalCount}/${expectedCount}，未枚举 ${omittedCount} 条（容差内，最多 ${MAX_ACCEPTED_MISSING_RECORDS} 条）`
     : `；全库计数 ${snapshot.totalCount}/${expectedCount}，未枚举 0 条`;
-  const summary = `完整扫描 ${formatShanghaiDateTime(range.startEpoch)} 至 ${formatShanghaiDateTime(range.endEpoch)} 完成；下界已覆盖：是；${included.length} 条${included.length ? "" : omittedCount ? "（可见结果为 0，缺口可能影响本周覆盖）" : "，确认无匹配"}${gapSummary}（分页 ${snapshot.pageCount} 页）`;
+  const summary = `完整扫描 ${formatShanghaiDateTime(range.startEpoch)} 至 ${formatShanghaiDateTime(range.endEpoch)} 完成；扫描开始 ${snapshot.scanStartedAt}；下界已覆盖：是；${included.length} 条${included.length ? "" : omittedCount ? "（可见结果为 0，缺口可能影响本周覆盖）" : "，确认无匹配"}${gapSummary}（分页 ${snapshot.pageCount} 页）`;
 
   await mkdir(weekRoot, { recursive: true });
   const scan = { range: { start: formatShanghaiDateTime(range.startEpoch), endExclusive: formatShanghaiDateTime(range.endEpoch) },
@@ -896,6 +949,7 @@ const verifyDetail = true;
 const maxSteps = ${Number.isSafeInteger(maxSteps) ? maxSteps : MAX_SCAN_STEPS};
 const maxAcceptedMissingRecords = ${MAX_ACCEPTED_MISSING_RECORDS};
 const seen = new Map();
+const reconcileFlomoScanRecord = ${reconcileFlomoScanRecord.toString()};
 let retryAfterMs = null;
 let stage = 'taskspace-acquire';
 let initialCount = null;
@@ -1054,6 +1108,7 @@ const state = async () => {
   }
     return page.evaluate((key) => {
       ${extractFlomoTextHelper}
+      const reconcileFlomoScanRecord = ${reconcileFlomoScanRecord.toString()};
       const normalize = (value) => String(value || '').replaceAll(String.fromCharCode(13), '').split(String.fromCharCode(10)).map((line) => line.trimEnd()).join(String.fromCharCode(10)).trim();
     const loadingNodes = () => [...document.querySelectorAll('.loading,[class*=loading],[class*=Loading],[aria-busy="true"]')]
       .filter((item) => item.offsetParent !== null && (["loading", "加载中", "正在加载"].includes((item.innerText || '').trim()) || item.getAttribute('aria-busy') === 'true'));
@@ -1151,13 +1206,11 @@ const state = async () => {
         newRecords.push(record);
       } else {
         const old = store.get(link.id);
-        if (old.createdAt !== record.createdAt || old.bodyText !== record.bodyText || old.bodySourceText !== record.bodySourceText ||
-            JSON.stringify(old.tags || []) !== JSON.stringify(record.tags) || old.url !== record.url ||
-            JSON.stringify(old.images || []) !== JSON.stringify(record.images || [])) {
-          conflicts.push(link.id);
-        } else if (record.isPinned && !old.isPinned) {
-          old.isPinned = true;
-          pinnedUpdates.push(link.id);
+        const merged = reconcileFlomoScanRecord(old, record);
+        if (!merged) conflicts.push(link.id);
+        else {
+          if (record.isPinned && !old.isPinned) pinnedUpdates.push(link.id);
+          store.set(link.id, merged);
         }
       }
     }
@@ -1327,9 +1380,9 @@ try {
     for (const record of current.records) {
       if (seen.has(record.memoId)) {
         const old = seen.get(record.memoId);
-        if (old.createdAt !== record.createdAt || old.bodyText !== record.bodyText || old.bodySourceText !== record.bodySourceText || old.url !== record.url ||
-            JSON.stringify(old.images || []) !== JSON.stringify(record.images || [])) throw new Error('scan-record-conflict');
-        old.isPinned ||= record.isPinned;
+        const merged = reconcileFlomoScanRecord(old, record);
+        if (!merged) throw new Error('scan-record-conflict');
+        seen.set(record.memoId, merged);
       } else seen.set(record.memoId, record);
     }
     for (const id of current.pinnedUpdates) if (seen.has(id)) seen.get(id).isPinned = true;
@@ -1430,8 +1483,9 @@ try {
     for (const record of after.records) {
       if (seen.has(record.memoId)) {
         const old = seen.get(record.memoId);
-        if (old.createdAt !== record.createdAt || old.bodyText !== record.bodyText || old.bodySourceText !== record.bodySourceText || old.url !== record.url) throw new Error('scan-record-conflict');
-        old.isPinned ||= record.isPinned;
+        const merged = reconcileFlomoScanRecord(old, record);
+        if (!merged) throw new Error('scan-record-conflict');
+        seen.set(record.memoId, merged);
       } else seen.set(record.memoId, record);
     }
     for (const id of after.pinnedUpdates) if (seen.has(id)) seen.get(id).isPinned = true;
@@ -1532,53 +1586,20 @@ try {
     const detailLinkSelector = '.memos div.memo a.time[href=' + JSON.stringify(detailTarget.href) + '] >> nth=0';
     await page.click(detailLinkSelector, { label: 'open longest original link' });
     stage = 'wait-longest-note';
-    let detailReady = false;
-    for (let attempt = 0; attempt < 60 && !detailReady; attempt += 1) {
-      try {
-        detailReady = await page.evaluate(({ id, expectedBodySource }) => {
+    await page.waitForFunction((id) => {
       const sheet = document.querySelector('.memo-detail-sheet');
       const rect = sheet?.getBoundingClientRect();
       const visible = Boolean(rect && rect.width > 0 && rect.height > 0 && window.getComputedStyle(sheet).display !== 'none');
       if (!visible) return false;
-      const originalLinks = [...sheet.querySelectorAll('a.time[href*="memo_id="]')].filter((link) => {
+      const targetLinks = [...sheet.querySelectorAll('a.time[href*="memo_id="]')].filter((link) => {
         try { return new URL(link.href).searchParams.get('memo_id') === id; } catch { return false; }
       });
-      const routeMatches = new URL(location.href).searchParams.get('memo_id') === id;
-      const routeConflicts = new URL(location.href).searchParams.has('memo_id') && !routeMatches;
-      const bodySource = (body) => window.__learnXFlomoExtractDetailBody(body);
+      const routeId = new URL(location.href).searchParams.get('memo_id');
+      const routeMatches = routeId === id;
+      const routeConflicts = Boolean(routeId && !routeMatches);
       const primaryRoots = [...sheet.querySelectorAll('div.normal:not(.memo-card)')];
-      const roots = [...new Set(originalLinks.map((link) => link.closest('.normal') || link.closest('div.memo')).filter(Boolean))];
-      const bodyRoots = roots.filter((root) => [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')]
-        .some((body) => [bodySource(body).text, bodySource(body).source].includes(expectedVisibleBody)));
-      const primaryBodyRoots = primaryRoots.filter((root) => [...root.querySelectorAll('[class], p, li, blockquote')]
-        .filter((body) => (body.innerText || '').trim())
-        .some((body) => [bodySource(body).text, bodySource(body).source].includes(expectedVisibleBody)));
-      window.__learnXFlomoDetailMatch = {
-        primaryRootCount: primaryRoots.length,
-        timeTargetLinkCount: originalLinks.length,
-        rootCount: roots.length,
-        bodyRootCount: bodyRoots.length,
-        primaryBodyRootCount: primaryBodyRoots.length,
-        bodyTextMatched: roots.some((root) => [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')]
-          .some((body) => bodySource(body).text === expectedVisibleBody)),
-        bodySourceMatched: roots.some((root) => [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')]
-          .some((body) => bodySource(body).source === expectedVisibleBody)),
-      };
-      const card = primaryBodyRoots.length === 1 ? primaryBodyRoots[0]
-        : primaryRoots.length === 1 ? primaryRoots[0]
-        : bodyRoots.length === 1 ? bodyRoots[0]
-          : (!bodyRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      window.__learnXFlomoDetailMatch = {
-        ...window.__learnXFlomoDetailMatch,
-        cardFound: Boolean(card),
-        cardBodyPresent: Boolean((card?.innerText || '').trim()),
-      };
-      return !routeConflicts && primaryRoots.length === 1;
-        }, { id: longest.memoId, expectedBodySource, expectedVisibleBody });
-      } catch {}
-      if (!detailReady) await page.waitForTimeout(1000);
-    }
-    if (!detailReady) throw new Error('detail-link-unresolved');
+      return !routeConflicts && primaryRoots.length === 1 && (targetLinks.length === 1 || routeMatches);
+    }, longest.memoId, { timeout: 120000 });
     stage = 'open-longest-editor';
     // The list renderer and detail card can truncate the same tail; compare against Flomo's full editor.
     const editorState = ({ id, expectedBodySource, expectedVisibleBody }) => page.evaluate(({ memoId, expectedBodySource, expectedVisibleBody }) => {

@@ -63,6 +63,7 @@ test("full-week sync activates one validated snapshot and renders weekly input f
   const status = await readWeeklySourceStatus(weekRoot, week);
   assert.equal(status.sources.flomo.status, "ready");
   assert.equal(status.sources.flomo.count, 1);
+  assert.match(status.sources.flomo.summary, /扫描开始 2026-10-11T00:00:00.000Z/);
 });
 
 test("YW-Context mirror runs after activation and its failure does not change Learn-X Flomo success", async (t) => {
@@ -270,6 +271,7 @@ test("publishes weekly notes when the stable full scan has one user-accepted gap
   const status = await readWeeklySourceStatus(weekRoot, week);
   assert.equal(status.sources.flomo.status, "ready");
   assert.match(status.sources.flomo.summary, /未枚举 1 条（容差内，最多 10 条）/);
+  assert.match(status.sources.flomo.summary, /扫描开始 2026-10-11T00:00:00.000Z/);
   assert.equal(paths(root).onlineStorageActive, true);
   assert.equal((await readJson(paths(root).catalog)).coverage.omittedCount, 1);
 });
@@ -303,6 +305,7 @@ test("filters generated Learn-X records before hourly density validation", async
   assert.equal(paths(root).onlineStorageActive, true);
   const status = await readWeeklySourceStatus(weekRoot, week);
   assert.equal(status.sources.flomo.status, "empty");
+  assert.match(status.sources.flomo.summary, /扫描开始 2026-10-11T00:00:00.000Z/);
 });
 
 test("rejects more than ten missing records without replacing an old week file or activating the snapshot", async (t) => {

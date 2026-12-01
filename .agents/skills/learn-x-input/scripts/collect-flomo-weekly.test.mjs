@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { defaultFlomoPrivateDataRoot } from "./lib/flomo-full-snapshot.mjs";
-import { buildEgoFullScanScript, buildEgoScanScript, buildFlomoTaskSpaceName, collectFlomoFullSnapshot, collectFlomoWeekly, classifyFlomoError, formatCliError, parseArgs, parseMemoTime, scanFlomoWithEgo, validateCompleteScan } from "./collect-flomo-weekly.mjs";
+import { buildEgoFullScanScript, buildEgoScanScript, buildFlomoTaskSpaceName, collectFlomoFullSnapshot, collectFlomoWeekly, classifyFlomoError, formatCliError, parseArgs, parseMemoTime, reconcileFlomoScanRecord, scanFlomoWithEgo, validateCompleteScan } from "./collect-flomo-weekly.mjs";
 
 test("each Flomo invocation gets an automation-scoped TaskSpace name", () => {
   const first = buildFlomoTaskSpaceName("123e4567-e89b-42d3-a456-426614174000", "learn-x-flomo-00-10");
@@ -14,6 +14,39 @@ test("each Flomo invocation gets an automation-scoped TaskSpace name", () => {
   assert.equal(first, "learn-x-flomo-00-10-flomo-123e4567-e89b-42d3-a456-426614174000");
   assert.notEqual(first, second);
   assert.throws(() => buildFlomoTaskSpaceName("invalid", "learn-x-flomo-00-10"), /invocation-id-invalid/);
+});
+
+test("reconciles repeated Flomo records across formatting and lazy-image changes", () => {
+  const imageA = { url: "https://flomo-image.example/a", position: 0 };
+  const imageB = { url: "https://flomo-image.example/b", position: 1 };
+  const previous = {
+    memoId: "memo-1", url: "https://v.flomoapp.com/mine/?memo_id=memo-1", createdAt: "2026-11-23T02:50:00.000Z",
+    bodyText: "first line\nsecond line", bodySourceText: "first line\nsecond line", tags: ["tag"], isPinned: false,
+    images: [imageA], imageCount: 1, truncatedImageCount: 0,
+  };
+  const afterLazyLoad = {
+    ...previous, bodyText: "first line second line", isPinned: true,
+    images: [imageA, imageB], imageCount: 2, truncatedImageCount: 0,
+  };
+
+  const merged = reconcileFlomoScanRecord(previous, afterLazyLoad);
+  assert.ok(merged);
+  assert.equal(merged.bodyText, previous.bodyText);
+  assert.equal(merged.isPinned, true);
+  assert.deepEqual(merged.images, [imageA, imageB]);
+  assert.equal(merged.imageCount, 2);
+  assert.equal(merged.truncatedImageCount, 0);
+  assert.deepEqual(reconcileFlomoScanRecord(merged, { ...previous, images: [imageA], imageCount: 1 }), merged);
+
+  assert.equal(reconcileFlomoScanRecord(previous, { ...afterLazyLoad, bodySourceText: "edited source" }), null);
+  assert.equal(reconcileFlomoScanRecord(previous, {
+    ...previous, images: [{ url: "https://flomo-image.example/replaced", position: 0 }], imageCount: 1,
+  }), null);
+  const generated = buildEgoFullScanScript({ taskName: "learn-x-flomo-test-run", resultPath: "/tmp/flomo-scan-result.json", maxSteps: 1 });
+  assert.match(generated, /const reconcileFlomoScanRecord = function reconcileFlomoScanRecord/);
+  assert.match(generated, /const merged = reconcileFlomoScanRecord\(old, record\)/);
+  assert.match(generated, /await page\.waitForFunction\(\(id\) =>/);
+  assert.doesNotMatch(generated, /detailReady/);
 });
 
 test("full Flomo scan rejects unsafe private artifacts before creating a browser result", async (t) => {
@@ -215,6 +248,7 @@ test("writes only complete target-week Flomo records, deduplicates, filters gene
   assert.match(mirror, /置顶的长期笔记/);
   assert.equal(status.sources.flomo.status, "ready");
   assert.equal(status.sources.flomo.count, 2);
+  assert.match(status.sources.flomo.summary, /扫描开始 2026-10-05T00:00:00.000Z/);
 });
 
 test("holds a legacy weekly scan above five notes per Shanghai hour and preserves the prior file", async (t) => {
@@ -258,6 +292,7 @@ test("records a complete trusted empty scan without reading or replacing a stale
   assert.equal(await readFile(path.join(outputRoot, "flomo.md"), "utf8"), old);
   assert.equal(status.sources.flomo.status, "empty");
   assert.match(status.sources.flomo.summary, /完整扫描.*下界已覆盖：是；0 条/);
+  assert.match(status.sources.flomo.summary, /扫描开始 2026-10-05T00:00:00.000Z/);
   assert.equal(status.sources.flomo.preservedStaleFile, true);
 });
 
