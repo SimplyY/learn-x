@@ -286,6 +286,18 @@ export function createOnlineFlomoSnapshot(scan) {
   };
 }
 
+export function assertCompleteFlomoSnapshotCoverage(snapshot) {
+  const coverage = snapshot?.coverage;
+  const observedCount = coverage?.observedCount;
+  if (!coverage || coverage.status !== "complete" || coverage.omittedCount !== 0 ||
+      !Number.isInteger(coverage.expectedCount) || observedCount !== coverage.expectedCount ||
+      !Number.isInteger(snapshot?.totalCount) || snapshot.totalCount !== observedCount ||
+      !Array.isArray(snapshot.records) || snapshot.records.length !== observedCount || coverage.ratio !== 1) {
+    throw new Error("flomo-full-scan-coverage-incomplete");
+  }
+  return snapshot;
+}
+
 export function renderOnlineFlomoCard(snapshot, record = getDetailVerifiedRecord(snapshot)) {
   if (!record) throw new Error("flomo-full-snapshot-empty-preview");
   const excerpt = [...record.body].slice(0, 180).join("").trim();
@@ -345,6 +357,7 @@ export async function writeStagedOnlineFlomoSnapshot(repoRoot, scan, {
   previewPath,
 } = {}) {
   const snapshot = createOnlineFlomoSnapshot(scan);
+  assertCompleteFlomoSnapshotCoverage(snapshot);
   const runtime = await resolveFlomoPrivateDataRoot(repoRoot, storageRoot);
   const stagePath = await resolveFlomoPathAllowed(snapshotPath || path.join(runtime, "staged", `online-snapshot-${snapshot.snapshotId}.json`));
   const previewFile = await resolveFlomoPathAllowed(previewPath || path.join(runtime, "staged", `online-snapshot-${snapshot.snapshotId}-preview.md`));
@@ -433,6 +446,7 @@ export async function readVerifiedStagedOnlineFlomoSnapshot(snapshotPath, { stor
     catch { throw new Error("online-snapshot-bundle-invalid"); }
     if (sha256(content) !== entry.sha256) throw new Error("online-snapshot-bundle-invalid");
   }
+  assertCompleteFlomoSnapshotCoverage(snapshot);
   return {
     snapshot,
     bundlePath,

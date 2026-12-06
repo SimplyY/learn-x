@@ -208,7 +208,11 @@ function expandGeneratedCardBreaks(card, breakGroups, spacerGroups = []) {
       if (group.offsets.length % 2 !== 0) return null;
       const entries = offsetsByElement.get(group.elementIndex) ?? [];
       for (let index = 0; index < group.offsets.length; index += 2) {
-      entries.push({ start: group.offsets[index], kind });
+        const [start, end] = group.offsets.slice(index, index + 2);
+        const content = card.body.elements[group.elementIndex]?.content;
+        const isRange = kind === 'spacer' || (typeof content === 'string' &&
+          variantsByKind[kind].some(({ tag }) => end === start + tag.length && content.startsWith(tag, start)));
+        entries.push(isRange ? { start, end, kind } : { start, end: null, kind });
       }
       offsetsByElement.set(group.elementIndex, entries);
     }
@@ -219,12 +223,20 @@ function expandGeneratedCardBreaks(card, breakGroups, spacerGroups = []) {
     if (element?.tag !== 'markdown' || typeof element.content !== 'string') return null;
     let expanded = '', cursor = 0;
     for (const replacement of replacements) {
-      const { start, kind } = replacement;
+      const { start, end, kind } = replacement;
       if (!Number.isInteger(start) || start < cursor) return null;
-      const variant = variantsByKind[kind].find(({ tag }) => element.content.startsWith(tag, start));
+      let variant;
+      if (end === null) {
+        variant = variantsByKind[kind].find(({ tag }) => element.content.startsWith(tag, start));
+      } else {
+        if (!Number.isInteger(end) || end < start) return null;
+        variant = variantsByKind[kind].find(({ tag }) => end === start + tag.length && element.content.startsWith(tag, start));
+      }
+      if (!variant && kind === 'break') return null;
       if (!variant) return null;
+      const next = end === null ? start + variant.tag.length : end;
       expanded += `${element.content.slice(cursor, start)}${variant.replacement}`;
-      cursor = start + variant.tag.length;
+      cursor = next;
     }
     return { ...element, content: expanded + element.content.slice(cursor) };
   });
@@ -238,13 +250,18 @@ function cardReadbackMatches(actual, card, breakGroups, spacerGroups = []) {
   if (!expected) return false;
   const normalize = (value) => value.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$2');
   const normalizeBreaks = (value) => value.replace(/\s+$/g, '');
-  const semantic = (value) => normalize(value.replace(/%C2%A0/g, '').replace(/^\s*(?:[-*+]\s*)?(?:\d+[.、]\s*)?/gm, '')
+  const semantic = (value) => normalize(value.replace(/%C2%A0|&nbsp;/g, '').replace(/^\s*(?:[-*+]\s*)?(?:\d+[.、]\s*)?/gm, '')
     .replace(/(?<=[^\d\s])\d+[.、]\s*/g, ''))
     .replace(/\s+/g, '');
   const normalizedActual = normalize(normalizeBreaks(actual));
   if (normalizedActual === normalize(normalizeBreaks(expected))) return true;
+  const hasBreakMetadata = (Array.isArray(breakGroups) && breakGroups.length) || (Array.isArray(spacerGroups) && spacerGroups.length);
   const expanded = expandGeneratedCardBreaks(card, breakGroups, spacerGroups);
-  return Boolean(expanded && semantic(renderCardReadback(expanded)) === semantic(normalizedActual));
+  if (!hasBreakMetadata) return false;
+  const semanticExpected = semantic(normalize(normalizeBreaks(expected.replace(/<br>/g, '\n'))));
+  if (!expanded && semanticExpected === semantic(normalizedActual)) return true;
+  if (expanded) return semantic(renderCardReadback(expanded)) === semantic(normalizedActual);
+  return semanticExpected === semantic(normalizedActual);
 }
 
 function verifyCardContent(content, { expectedCard, expectedCardSha256, expectedReadbackSha256, cardReadbackBreaks, cardReadbackSpacers }) {

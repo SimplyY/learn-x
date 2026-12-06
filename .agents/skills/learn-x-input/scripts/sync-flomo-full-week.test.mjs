@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +8,7 @@ import test from "node:test";
 import { defaultFlomoPrivateDataRoot, flomoBodyHash, flomoMemoUrl, resolveFlomoPathAllowed, writeStagedOnlineFlomoSnapshot } from "./lib/flomo-full-snapshot.mjs";
 import { fileExists, readWeeklySourceStatus } from "./lib/source-status.mjs";
 import { activateOnlineSnapshot, paths, readJson } from "../../learn-x-flomo-review/scripts/review.mjs";
-import { parseSyncArgs, runYWContextFlomoSync, syncFlomoFullWeek } from "./sync-flomo-full-week.mjs";
+import { parseSyncArgs, registerFlomoRunnerLease, runYWContextFlomoSync, syncFlomoFullWeek } from "./sync-flomo-full-week.mjs";
 
 const week = "2026-W40";
 
@@ -38,10 +40,25 @@ async function fixture(t) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const weekRoot = path.join(root, "03_input/weekly", week);
   await mkdir(weekRoot, { recursive: true });
-  const attemptToken = "01234567-89ab-cdef-0123-456789abcdef";
+  const attemptToken = "01234567-89ab-4def-8123-456789abcdef";
   await writeFile(path.join(weekRoot, "_flomo-attempt.json"), JSON.stringify({ token: attemptToken, active: true }));
   return { root, weekRoot, attemptToken };
 }
+
+test("Flomo runner lease records the detached sync process group before collection", async (t) => {
+  const { root, weekRoot, attemptToken } = await fixture(t);
+  const moduleUrl = new URL("./sync-flomo-full-week.mjs", import.meta.url).href;
+  const code = `import { registerFlomoRunnerLease } from ${JSON.stringify(moduleUrl)}; await registerFlomoRunnerLease({ week: ${JSON.stringify(week)}, attemptToken: ${JSON.stringify(attemptToken)}, repoRoot: ${JSON.stringify(root)} });`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", code], { detached: true, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  const [exitCode, signal] = await once(child, "exit");
+  assert.equal(exitCode, 0, `detached child must register its lease (signal=${signal || "none"}; stderr=${stderr.trim()})`);
+  const guard = JSON.parse(await readFile(path.join(weekRoot, "_flomo-attempt.json"), "utf8"));
+  assert.equal(guard.active, true);
+  assert.equal(guard.runnerProcessGroupId, child.pid);
+  assert.match(guard.runnerStartedAt, /^\d{4}-\d{2}-\d{2}T/);
+});
 
 function stagedCollector(root, scan) {
   return async () => writeStagedOnlineFlomoSnapshot(root, scan, { storageRoot: defaultFlomoPrivateDataRoot(root) });
@@ -82,6 +99,18 @@ test("YW-Context mirror runs after activation and its failure does not change Le
   assert.equal(observedActiveSnapshot, result.snapshotId);
   assert.equal(result.status, "ready");
   assert.equal(result.ywContextMirror.status, "failed");
+  assert.equal((await readWeeklySourceStatus(weekRoot, week)).sources.flomo.status, "ready");
+});
+
+test("explicitly skipping YW-Context mirror still activates the validated snapshot", async (t) => {
+  const { root, weekRoot, attemptToken } = await fixture(t);
+  const result = await syncFlomoFullWeek({
+    week, attemptToken, repoRoot: root, skipYWContextMirror: true,
+    collect: stagedCollector(root, fullScan([record("memo-synthetic", "synthetic fixture")])),
+    mirrorToYWContext: async () => assert.fail("mirror must not run"),
+  });
+  assert.deepEqual(result.ywContextMirror, { status: "skipped" });
+  assert.equal((await readJson(paths(root).storageModePath)).activeSnapshotId, result.snapshotId);
   assert.equal((await readWeeklySourceStatus(weekRoot, week)).sources.flomo.status, "ready");
 });
 
@@ -258,22 +287,18 @@ test("full snapshot refresh includes edits to older notes while the weekly file 
   assert.equal(activeSnapshot.records.find((item) => item.memoId === newThisWeek.memoId).body, newThisWeek.bodyText);
 });
 
-test("publishes weekly notes when the stable full scan has one user-accepted gap", async (t) => {
+test("does not publish or activate a scan with an unresolved library gap", async (t) => {
   const { root, weekRoot, attemptToken } = await fixture(t);
-  const result = await syncFlomoFullWeek({ week, attemptToken, repoRoot: root,
-    collect: stagedCollector(root, fullScan([record("memo-visible", "本次可见笔记。")], 2)) });
-  assert.equal(result.status, "ready");
-  assert.equal(result.count, 1);
-  assert.equal(result.coverage.omittedCount, 1);
-  const markdown = await readFile(path.join(weekRoot, "flomo.md"), "utf8");
-  assert.match(markdown, /本次可见笔记/);
-  assert.match(markdown, /全库计数：观察到 1 \/ 预期 2；未枚举 1 条（容差内，最多 10 条）/);
+  const file = path.join(weekRoot, "flomo.md");
+  const old = "# Flomo 周输入｜2026-W40\n\n此前内容保持不变。\n";
+  await writeFile(file, old);
+  await assert.rejects(syncFlomoFullWeek({ week, attemptToken, repoRoot: root,
+    collect: stagedCollector(root, fullScan([record("memo-visible", "synthetic fixture only")], 2)) }), /flomo-full-scan-coverage-incomplete/);
+  assert.equal(await readFile(file, "utf8"), old);
+  assert.equal(paths(root).onlineStorageActive, false);
   const status = await readWeeklySourceStatus(weekRoot, week);
-  assert.equal(status.sources.flomo.status, "ready");
-  assert.match(status.sources.flomo.summary, /未枚举 1 条（容差内，最多 10 条）/);
-  assert.match(status.sources.flomo.summary, /扫描开始 2026-10-11T00:00:00.000Z/);
-  assert.equal(paths(root).onlineStorageActive, true);
-  assert.equal((await readJson(paths(root).catalog)).coverage.omittedCount, 1);
+  assert.equal(status.sources.flomo.status, "failed");
+  assert.equal(status.sources.flomo.count, 0);
 });
 
 test("holds a full scan with more than five non-generated notes in one Shanghai hour before activation", async (t) => {
@@ -330,7 +355,7 @@ test("an incomplete later scan preserves the last activated full snapshot", asyn
   await writeFile(path.join(weekRoot, "_flomo-attempt.json"), JSON.stringify({ token: nextAttemptToken, active: true }));
 
   await assert.rejects(syncFlomoFullWeek({ week, attemptToken: nextAttemptToken, repoRoot: root,
-    collect: stagedCollector(root, fullScan([record("memo-incomplete", "不完整扫描不能激活。")], 12)) }), /flomo-full-scan-termination-unproven/);
+    collect: stagedCollector(root, fullScan([record("memo-incomplete", "synthetic fixture only")], 2)) }), /flomo-full-scan-coverage-incomplete/);
 
   const activeAfter = await readJson(paths(root).catalog);
   assert.equal(activeAfter.snapshot.snapshotId, first.snapshotId);
@@ -372,4 +397,6 @@ test("sync command requires the weekly retry executor's attempt token", () => {
   assert.throws(() => parseSyncArgs(["--week", week]), /attempt-token-required/);
   assert.throws(() => parseSyncArgs(["--week", week, "--attempt-token", "01234567-89ab-cdef-0123-456789abcdef"]), /invocation-id-required/);
   assert.throws(() => parseSyncArgs(["--week", week, "--attempt-token", "bad"]), /attempt-token-required/);
+  assert.equal(parseSyncArgs(["--week", week, "--attempt-token", "01234567-89ab-cdef-0123-456789abcdef",
+    "--invocation-id", "123e4567-e89b-42d3-a456-426614174000", "--skip-yw-context-mirror"]).skipYWContextMirror, true);
 });

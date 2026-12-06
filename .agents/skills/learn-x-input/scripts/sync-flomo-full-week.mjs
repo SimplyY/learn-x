@@ -8,7 +8,7 @@ import { collectFlomoFullSnapshot, classifyFlomoError, formatCliError, preflight
 import { fileExists, updateWeeklySourceStatus } from "./lib/source-status.mjs";
 import { readVerifiedStagedOnlineFlomoSnapshot, resolveFlomoPrivateDataRoot } from "./lib/flomo-full-snapshot.mjs";
 import { normalizeWeek } from "./collect-weread-weekly.mjs";
-import { activateOnlineSnapshot, paths as flomoReviewPaths, repoRoot as defaultRepoRoot } from "../../learn-x-flomo-review/scripts/review.mjs";
+import { activateOnlineSnapshot, paths as flomoReviewPaths, repoRoot as defaultRepoRoot, withLock } from "../../learn-x-flomo-review/scripts/review.mjs";
 
 async function readOptionalFile(filePath) {
   try { return await readFile(filePath); }
@@ -62,9 +62,31 @@ export async function readFlomoAttemptToken(weekRoot, expectedToken) {
   return true;
 }
 
+export async function registerFlomoRunnerLease({ week, attemptToken, repoRoot = defaultRepoRoot } = {}) {
+  const targetWeek = normalizeWeek(week);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(attemptToken || ""))) {
+    throw new Error("flomo-attempt-token-required");
+  }
+  try { process.kill(-process.pid, 0); }
+  catch { throw new Error("flomo-runner-process-group-unavailable"); }
+  const guardPath = path.join(repoRoot, "03_input/weekly", targetWeek, "_flomo-attempt.json");
+  await withLock(repoRoot, async () => {
+    let guard;
+    try { guard = JSON.parse(await readFile(guardPath, "utf8")); }
+    catch (error) { if (error.code === "ENOENT" || error instanceof SyntaxError) throw new Error("flomo-attempt-token-stale"); throw error; }
+    if (guard?.active !== true || guard.token !== attemptToken) throw new Error("flomo-attempt-token-stale");
+    if (Number.isSafeInteger(guard.runnerProcessGroupId) && guard.runnerProcessGroupId !== process.pid) {
+      throw new Error("flomo-runner-process-group-conflict");
+    }
+    await atomicReplaceFile(guardPath, Buffer.from(`${JSON.stringify({ ...guard,
+      runnerProcessGroupId: process.pid, runnerStartedAt: new Date().toISOString() })}\n`));
+  });
+  return { registered: true };
+}
+
 export async function syncFlomoFullWeek({ week, attemptToken, invocationId = randomUUID(), repoRoot = defaultRepoRoot, storageRoot,
   collect = collectFlomoFullSnapshot, activate = activateOnlineSnapshot, publish = publishFlomoSnapshotWeek,
-  mirrorToYWContext = runYWContextFlomoSync } = {}) {
+  mirrorToYWContext = runYWContextFlomoSync, skipYWContextMirror = false } = {}) {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(invocationId || ""))) {
     throw new Error("flomo-invocation-id-required");
   }
@@ -105,9 +127,11 @@ export async function syncFlomoFullWeek({ week, attemptToken, invocationId = ran
         file: "flomo.md", count: weekly.count, summary: weekly.summary,
         preservedStaleFile: !weekly.count && await fileExists(notesPath) });
     }
-    let ywContextMirror;
-    try { ywContextMirror = await mirrorToYWContext(repoRoot); }
-    catch { ywContextMirror = { status: "failed", error_code: "yw_context_sync_failed" }; }
+    let ywContextMirror = { status: "skipped" };
+    if (!skipYWContextMirror) {
+      try { ywContextMirror = await mirrorToYWContext(repoRoot); }
+      catch { ywContextMirror = { status: "failed", error_code: "yw_context_sync_failed" }; }
+    }
     return { ...weekly, activation: activation.status, snapshotId: snapshot.snapshotId, capturedAt: snapshot.capturedAt,
       coverage: snapshot.coverage, termination: snapshot.termination, ywContextMirror };
   } catch (error) {
@@ -166,6 +190,7 @@ export function parseSyncArgs(argv) {
     if (argv[index] === "--week") options.week = argv[++index];
     else if (argv[index] === "--attempt-token") options.attemptToken = argv[++index];
     else if (argv[index] === "--invocation-id") options.invocationId = argv[++index];
+    else if (argv[index] === "--skip-yw-context-mirror") options.skipYWContextMirror = true;
     else if (argv[index] === "--help" || argv[index] === "-h") options.help = true;
     else throw new Error(`unknown-argument:${argv[index]}`);
   }
@@ -184,6 +209,7 @@ async function main(argv = process.argv.slice(2)) {
     console.log("Usage: node sync-flomo-full-week.mjs --week YYYY-Www --attempt-token UUID --invocation-id UUID (run through weekly:retry)");
     return { help: true };
   }
+  await registerFlomoRunnerLease({ week: options.week, attemptToken: options.attemptToken });
   const result = await syncFlomoFullWeek(options);
   console.log(JSON.stringify(result));
   return result;

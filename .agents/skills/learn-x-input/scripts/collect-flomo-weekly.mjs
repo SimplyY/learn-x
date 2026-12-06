@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileExists, updateWeeklySourceStatus } from "./lib/source-status.mjs";
 import { learnXGeneratedReason } from "./lib/flomo-filter.mjs";
-import { assertFlomoPathWithinRoot, assertPrivateFlomoStorageTree, ensurePrivateFlomoDirectory, MAX_ACCEPTED_MISSING_RECORDS, resolveFlomoPathAllowed, resolveFlomoPrivateDataRoot, writeStagedOnlineFlomoSnapshot } from "./lib/flomo-full-snapshot.mjs";
+import { assertCompleteFlomoSnapshotCoverage, assertFlomoPathWithinRoot, assertPrivateFlomoStorageTree, ensurePrivateFlomoDirectory, MAX_ACCEPTED_MISSING_RECORDS, resolveFlomoPathAllowed, resolveFlomoPrivateDataRoot, writeStagedOnlineFlomoSnapshot } from "./lib/flomo-full-snapshot.mjs";
 import { isoWeekRangeShanghai, normalizeWeek, defaultWeeklyReviewWeek } from "./collect-weread-weekly.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -300,6 +300,7 @@ export async function preflightFlomoSnapshotWeekPublication(snapshot, { week, re
 
 export async function publishFlomoSnapshotWeek(snapshot, { week, repoRoot: root = repoRoot, outputRoot, mirrorPath, deferStatusUpdate = false } = {}) {
   const targetWeek = normalizeWeek(week);
+  assertCompleteFlomoSnapshotCoverage(snapshot);
   if (!snapshot || snapshot.sourceMode !== "flomo-online-full" || !Array.isArray(snapshot.records) ||
       !Number.isFinite(Date.parse(snapshot.scanStartedAt)) || !Number.isFinite(Date.parse(snapshot.scanFinishedAt)) ||
       !Number.isInteger(snapshot.totalCount) || snapshot.totalCount !== snapshot.records.length || !snapshot.coverage) {
@@ -309,16 +310,16 @@ export async function publishFlomoSnapshotWeek(snapshot, { week, repoRoot: root 
   const omittedCount = coverage.omittedCount;
   const expectedCount = coverage.expectedCount;
   const termination = snapshot.termination;
-  const coverageValid = Number.isInteger(expectedCount) && expectedCount >= snapshot.totalCount &&
+  const coverageValid = Number.isInteger(expectedCount) && expectedCount === snapshot.totalCount &&
     Number.isInteger(coverage.observedCount) && coverage.observedCount === snapshot.totalCount &&
-    Number.isInteger(omittedCount) && omittedCount >= 0 && omittedCount <= MAX_ACCEPTED_MISSING_RECORDS &&
+    Number.isInteger(omittedCount) && omittedCount === 0 &&
     expectedCount - snapshot.totalCount === omittedCount &&
-    coverage.status === (omittedCount === 0 ? "complete" : "accepted-with-gaps") &&
+    coverage.status === "complete" &&
     termination?.expectedCount === expectedCount && termination?.observedUniqueIds === snapshot.totalCount &&
     termination?.missingCount === omittedCount && termination?.enumerationComplete === true &&
     termination?.stableScrollPasses >= 2 && termination?.atBottom === true &&
     termination?.hasMore === false && termination?.loading === false &&
-    termination?.reason === (omittedCount === 0 ? "library-count-and-stable-ids" : "stable-bottom-with-accepted-count-gap");
+    termination?.reason === "library-count-and-stable-ids";
   if (!coverageValid) throw new Error("flomo-week-snapshot-coverage-invalid");
   const { range, generatedExcluded, filtered, included } = selectSnapshotWeekMemos(snapshot, targetWeek);
   const weekRoot = outputRoot || path.join(root, "03_input/weekly", targetWeek);
@@ -505,6 +506,16 @@ export function formatCliError(error) {
     for (const field of ["libraryCount", "memoCardCount"]) {
       if (source[field] === null || Number.isInteger(source[field]) && source[field] >= 0 && source[field] <= MAX_MEMOS) page[field] = source[field];
     }
+    if (source.click && typeof source.click === "object") {
+      const click = {};
+      for (const field of ["hitTestSupported", "targetHit", "scrollChanged", "observerInstalled", "clickObserved", "clickTargetMatches", "clickTrusted", "sheetAdded", "sheetRemoved", "sheetVisibleObserved", "sheetHiddenAfterVisible", "sheetVisibilityMutationObserved"]) {
+        if (typeof source.click[field] === "boolean") click[field] = source.click[field];
+      }
+      for (const field of ["scrollAtMs", "hitAtMs", "clickAtMs", "firstVisibleAtMs", "firstHiddenAfterVisibleAtMs", "firstVisibilityMutationAtMs"]) {
+        if (Number.isSafeInteger(source.click[field]) && source.click[field] >= 0 && source.click[field] <= 180000) click[field] = source.click[field];
+      }
+      if (Object.keys(click).length) page.click = click;
+    }
     if (source.detail && typeof source.detail === "object") {
       const detail = {};
       for (const field of ["sheetVisible", "routeMatches", "bodyPresent", "editorPresent", "targetListLinkVisible"]) {
@@ -570,7 +581,7 @@ export function classifyFlomoError(error) {
   if (/flomo-storage-(?:directory|file|symlink)-not-private|flomo-full-snapshot-storage-directory-not-private|review-private-directory-insecure|review-output-path-not-private/.test(value)) return "local-storage-permissions-invalid";
   if (/flomo-timestamp-density-review-required/.test(value)) return "timestamp-density-review-required";
   if (/ego.*(?:bootstrap|login|permission|control)|user.control|unauthori[sz]ed|forbidden/.test(value)) return "ego-login-or-control-required";
-  if (/task-exit-unconfirmed|taskspace-(?:binding-mismatch|resume-name-required)|cleanup-unconfirmed|detail-(?:body-mismatch|link-unresolved|editor-(?:unavailable|target-unavailable|cancel-unavailable)|verification-(?:missing|invalid))|library-count-(?:mismatch|gap-exceeds-tolerance|changed|unavailable)|memo-id-missing|body-incomplete|pagination-incomplete|pagination-control-missing|scan-record-conflict|scan-conflict/.test(value)) return "scan-integrity-check-failed";
+  if (/task-exit-unconfirmed|taskspace-(?:binding-mismatch|resume-name-required)|cleanup-unconfirmed|full-scan-coverage-incomplete|detail-(?:body-mismatch|link-unresolved|editor-(?:unavailable|target-unavailable|cancel-unavailable)|verification-(?:missing|invalid))|library-count-(?:mismatch|gap-exceeds-tolerance|changed|unavailable)|memo-id-missing|body-incomplete|pagination-incomplete|pagination-control-missing|scan-record-conflict|scan-conflict/.test(value)) return "scan-integrity-check-failed";
   if (/capacity/.test(value)) return "scan-capacity-exceeded";
   if (/rate.?limit|throttl|too many requests|http.?429/.test(value)) return "service-rate-limit";
   if (/timeout|timed out|etimedout|sigterm/.test(value)) return "network-timeout";
@@ -586,7 +597,7 @@ function classifyEgoExecutionStage(error, processOutput, currentStage) {
     ? `-exit-${error.code}`
     : typeof error?.code === "string" && /^[A-Z0-9_]{1,24}$/.test(error.code)
       ? `-${error.code.toLowerCase().replace(/_/g, "-")}` : "";
-  if (/failed to start ego lite|default agent sandbox.{0,80}full access|retry with full access/.test(value)) return `ego-cli-runner-startup${codeSuffix}`;
+  if (/failed to start ego lite/.test(value)) return `ego-cli-runner-startup${codeSuffix}`;
   if (/failed to connect to ego_cli bootstrap|cannot connect to the ego_cli bootstrap/.test(value)) return "ego-cli-bootstrap";
   if (error?.code === "ENOENT" && error?.path === "ego-browser") return "ego-cli-not-found";
   if (error?.killed || error?.code === "ETIMEDOUT") return "ego-cli-timeout";
@@ -959,6 +970,7 @@ let observedCards = 0;
 let complete = false;
 let detailTargetId = null;
 let detailMismatch = null;
+let detailClickDiagnostics = null;
 let idleCountMismatchPasses = 0;
 let stableScrollPasses = 0;
 let previousStableIds = null;
@@ -1539,23 +1551,83 @@ try {
         try { return new URL(link.href).searchParams.get('memo_id') === id; } catch { return false; }
       });
       const link = links[0];
+      const started = window.performance.now();
+      window.__learnXFlomoProbeTarget = link;
+      window.__learnXFlomoProbeStarted = started;
+      const list = document.querySelector('.memos');
+      const scrollBefore = list?.scrollTop;
       const existingSheet = document.querySelector('.memo-detail-sheet');
       const existingRect = existingSheet?.getBoundingClientRect();
       const existingSheetVisible = Boolean(existingRect && existingRect.width > 0 && existingRect.height > 0 && window.getComputedStyle(existingSheet).display !== 'none');
       // Flomo keeps the memo list in its own scroll container; Ego's click auto-scroll did not move it.
       link?.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const scrollAtMs = Math.max(0, Math.round(window.performance.now() - started));
+      const scrollChanged = Boolean(list && list.scrollTop !== scrollBefore);
       const rect = link?.getBoundingClientRect();
+      const hit = rect && typeof document.elementFromPoint === 'function'
+        ? document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) : null;
       return {
         count: links.length,
         existingSheetVisible,
         href: link?.getAttribute('href') || null,
         visible: Boolean(rect && rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight),
+        hitTestSupported: typeof document.elementFromPoint === 'function',
+        targetHit: Boolean(link && hit && (hit === link || link.contains(hit))),
+        scrollChanged,
+        scrollAtMs,
+        hitAtMs: Math.max(0, Math.round(window.performance.now() - started)),
       };
     }, longest.memoId);
+    if (detailTarget) detailClickDiagnostics = { hitTestSupported: detailTarget.hitTestSupported, targetHit: detailTarget.targetHit,
+      scrollChanged: detailTarget.scrollChanged, scrollAtMs: detailTarget.scrollAtMs, hitAtMs: detailTarget.hitAtMs };
     if (!detailTarget?.count) throw new Error('detail-link-unresolved');
     if (detailTarget.existingSheetVisible || !detailTarget.href || !detailTarget.visible) throw new Error('detail-link-unresolved');
     await page.evaluate(() => {
       ${extractFlomoTextHelper}
+      try {
+        const doc = document;
+        const win = window;
+        const lifecycle = { observerInstalled: true, clickObserved: false, sheetAdded: false, sheetRemoved: false,
+          sheetVisibleObserved: false, sheetHiddenAfterVisible: false, sheetVisibilityMutationObserved: false };
+        const elapsed = () => Math.max(0, Math.min(180000, Math.round(win.performance.now() - win.__learnXFlomoProbeStarted)));
+        const sample = () => {
+          const sheet = doc.querySelector('.memo-detail-sheet');
+          const rect = sheet?.getBoundingClientRect();
+          const style = sheet && win.getComputedStyle(sheet);
+          const visible = Boolean(rect && rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden');
+          if (visible && !lifecycle.sheetVisibleObserved) { lifecycle.sheetVisibleObserved = true; lifecycle.firstVisibleAtMs = elapsed(); }
+          if (!visible && lifecycle.sheetVisibleObserved && !lifecycle.sheetHiddenAfterVisible) { lifecycle.sheetHiddenAfterVisible = true; lifecycle.firstHiddenAfterVisibleAtMs = elapsed(); }
+        };
+        const clickListener = (event) => {
+          if (lifecycle.clickObserved) return;
+          const target = win.__learnXFlomoProbeTarget;
+          lifecycle.clickObserved = true;
+          lifecycle.clickTargetMatches = Boolean(target && (event.target === target || target.contains(event.target)));
+          lifecycle.clickTrusted = event.isTrusted === true;
+          lifecycle.clickAtMs = elapsed();
+        };
+        const hasSheet = (node) => node.nodeType === 1 && (node.matches('.memo-detail-sheet') || Boolean(node.querySelector('.memo-detail-sheet')));
+        const update = (records) => {
+          for (const record of records) {
+            if ([...record.addedNodes].some(hasSheet)) lifecycle.sheetAdded = true;
+            if ([...record.removedNodes].some(hasSheet)) lifecycle.sheetRemoved = true;
+            const sheet = doc.querySelector('.memo-detail-sheet');
+            if (record.type === 'attributes' && sheet && (record.target === sheet || record.target.contains(sheet)) && !lifecycle.sheetVisibilityMutationObserved) {
+              lifecycle.sheetVisibilityMutationObserved = true;
+              lifecycle.firstVisibilityMutationAtMs = elapsed();
+            }
+          }
+          sample();
+        };
+        const observer = new win.MutationObserver((records) => { try { update(records); } catch {} });
+        observer.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'] });
+        doc.addEventListener('click', clickListener, true);
+        sample();
+        let timer;
+        lifecycle.finish = () => { try { update(observer.takeRecords()); } catch {} observer.disconnect(); doc.removeEventListener('click', clickListener, true); win.clearTimeout(timer); delete win.__learnXFlomoProbeTarget; };
+        win.__learnXFlomoDetailLifecycle = lifecycle;
+        timer = win.setTimeout(() => lifecycle.finish(), 130000);
+      } catch {}
       const normalize = (value) => String(value || '')
         .replaceAll(String.fromCharCode(13), '')
         .split(String.fromCharCode(10))
@@ -1586,20 +1658,67 @@ try {
     const detailLinkSelector = '.memos div.memo a.time[href=' + JSON.stringify(detailTarget.href) + '] >> nth=0';
     await page.click(detailLinkSelector, { label: 'open longest original link' });
     stage = 'wait-longest-note';
-    await page.waitForFunction((id) => {
+    try {
+      await page.waitForFunction((id) => {
+        const sheet = document.querySelector('.memo-detail-sheet');
+        const rect = sheet?.getBoundingClientRect();
+        const visible = Boolean(rect && rect.width > 0 && rect.height > 0 && window.getComputedStyle(sheet).display !== 'none');
+        const routeId = new URL(location.href).searchParams.get('memo_id');
+        const roots = [...(sheet?.querySelectorAll('div.normal:not(.memo-card)') || [])];
+        if (!visible || (routeId && routeId !== id) || roots.length !== 1) return false;
+        const links = [...roots[0].querySelectorAll('a.time[href*="memo_id="]')]
+          .filter((link) => link.closest('.normal') === roots[0] && !link.closest('.memo-card'));
+        const lifecycle = window.__learnXFlomoDetailLifecycle;
+        const clickBoundPanel = !routeId && links.length === 0 && lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+        return Boolean((routeId === id || links.length > 0 || clickBoundPanel) && links.every((link) => {
+          try { return new URL(link.href).searchParams.get('memo_id') === id; } catch { return false; }
+        }));
+      }, longest.memoId, { timeout: 120000 });
+    } catch (error) {
+      if (!/timeout|timed out/i.test(String(error?.message || error))) throw error;
+      try {
+        await page.evaluate(({ id, expectedVisibleBody }) => {
       const sheet = document.querySelector('.memo-detail-sheet');
       const rect = sheet?.getBoundingClientRect();
       const visible = Boolean(rect && rect.width > 0 && rect.height > 0 && window.getComputedStyle(sheet).display !== 'none');
       if (!visible) return false;
-      const targetLinks = [...sheet.querySelectorAll('a.time[href*="memo_id="]')].filter((link) => {
+      const originalLinks = [...sheet.querySelectorAll('a.time[href*="memo_id="]')].filter((link) => {
         try { return new URL(link.href).searchParams.get('memo_id') === id; } catch { return false; }
       });
-      const routeId = new URL(location.href).searchParams.get('memo_id');
-      const routeMatches = routeId === id;
-      const routeConflicts = Boolean(routeId && !routeMatches);
+      const routeMatches = new URL(location.href).searchParams.get('memo_id') === id;
+      const routeConflicts = new URL(location.href).searchParams.has('memo_id') && !routeMatches;
+      const bodySource = (body) => window.__learnXFlomoExtractDetailBody(body);
       const primaryRoots = [...sheet.querySelectorAll('div.normal:not(.memo-card)')];
-      return !routeConflicts && primaryRoots.length === 1 && (targetLinks.length === 1 || routeMatches);
-    }, longest.memoId, { timeout: 120000 });
+      const roots = [...new Set(originalLinks.map((link) => link.closest('.normal') || link.closest('div.memo')).filter(Boolean))];
+      const bodyRoots = roots.filter((root) => [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')]
+        .some((body) => [bodySource(body).text, bodySource(body).source].includes(expectedVisibleBody)));
+      const primaryBodyRoots = primaryRoots.filter((root) => [...root.querySelectorAll('[class], p, li, blockquote')]
+        .filter((body) => (body.innerText || '').trim())
+        .some((body) => [bodySource(body).text, bodySource(body).source].includes(expectedVisibleBody)));
+      window.__learnXFlomoDetailMatch = {
+        primaryRootCount: primaryRoots.length,
+        timeTargetLinkCount: originalLinks.length,
+        rootCount: roots.length,
+        bodyRootCount: bodyRoots.length,
+        primaryBodyRootCount: primaryBodyRoots.length,
+        bodyTextMatched: roots.some((root) => [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')]
+          .some((body) => bodySource(body).text === expectedVisibleBody)),
+        bodySourceMatched: roots.some((root) => [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')]
+          .some((body) => bodySource(body).source === expectedVisibleBody)),
+      };
+      const card = primaryBodyRoots.length === 1 ? primaryBodyRoots[0]
+        : primaryRoots.length === 1 ? primaryRoots[0]
+        : bodyRoots.length === 1 ? bodyRoots[0]
+          : (!bodyRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
+      window.__learnXFlomoDetailMatch = {
+        ...window.__learnXFlomoDetailMatch,
+        cardFound: Boolean(card),
+        cardBodyPresent: Boolean((card?.innerText || '').trim()),
+      };
+        }, { id: longest.memoId, expectedVisibleBody });
+      } catch {}
+      throw new Error('detail-link-unresolved');
+    }
     stage = 'open-longest-editor';
     // The list renderer and detail card can truncate the same tail; compare against Flomo's full editor.
     const editorState = ({ id, expectedBodySource, expectedVisibleBody }) => page.evaluate(({ memoId, expectedBodySource, expectedVisibleBody }) => {
@@ -1611,6 +1730,9 @@ try {
       const routeConflicts = sheet && new URL(location.href).searchParams.has('memo_id') && !routeMatches;
       const bodySource = (body) => window.__learnXFlomoExtractDetailBody(body);
       const primaryRoots = [...(sheet?.querySelectorAll('div.normal:not(.memo-card)') || [])];
+      const primaryConflict = primaryRoots.some((root) => [...root.querySelectorAll('a.time[href*="memo_id="]')]
+        .filter((link) => link.closest('.normal') === root && !link.closest('.memo-card'))
+        .some((link) => { try { return new URL(link.href).searchParams.get('memo_id') !== memoId; } catch { return true; } }));
       const roots = [...new Set(originalLinks.map((link) => link.closest('.normal') || link.closest('div.memo')).filter(Boolean))];
       const matchingRoots = roots.filter((root) => {
         const bodies = [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')];
@@ -1621,7 +1743,11 @@ try {
       const card = primaryRoots.length === 1 ? primaryRoots[0]
         : matchingRoots.length === 1 ? matchingRoots[0]
           : (!matchingRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      if (routeConflicts || (!primaryRoots.length && !originalLinks.length && !routeMatches) || !card) return { found: false, editorReady: false, editorText: null, point: null, cancelAvailable: false };
+      const cardMatches = card && originalLinks.some((link) => (link.closest('.normal') || link.closest('div.memo')) === card && !link.closest('.memo-card'));
+      const lifecycle = window.__learnXFlomoDetailLifecycle;
+      const clickBoundPanel = !routeMatches && originalLinks.length === 0 && primaryRoots.length === 1 &&
+        lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+      if (routeConflicts || primaryConflict || (!routeMatches && !cardMatches && !clickBoundPanel) || !card) return { found: false, editorReady: false, editorText: null, point: null, cancelAvailable: false };
       const editor = card.querySelector('div.tiptap.ProseMirror');
       const body = card.querySelector('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content');
       const target = [...(body?.querySelectorAll('p, li, blockquote') || [])].find((item) => (item.innerText || item.textContent || '').trim()) || body || card.querySelector('.mainContent') || card;
@@ -1645,6 +1771,9 @@ try {
       const routeConflicts = sheet && new URL(location.href).searchParams.has('memo_id') && !routeMatches;
       const bodySource = (body) => window.__learnXFlomoExtractDetailBody(body);
       const primaryRoots = [...(sheet?.querySelectorAll('div.normal:not(.memo-card)') || [])];
+      const primaryConflict = primaryRoots.some((root) => [...root.querySelectorAll('a.time[href*="memo_id="]')]
+        .filter((link) => link.closest('.normal') === root && !link.closest('.memo-card'))
+        .some((link) => { try { return new URL(link.href).searchParams.get('memo_id') !== id; } catch { return true; } }));
       const roots = [...new Set(originalLinks.map((link) => link.closest('.normal') || link.closest('div.memo')).filter(Boolean))];
       const matchingRoots = roots.filter((root) => {
         const bodies = [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')];
@@ -1655,7 +1784,11 @@ try {
       const card = primaryRoots.length === 1 ? primaryRoots[0]
         : matchingRoots.length === 1 ? matchingRoots[0]
           : (!matchingRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      return Boolean(!routeConflicts && (primaryRoots.length === 1 || originalLinks.length || routeMatches) && card?.querySelector('div.tiptap.ProseMirror'));
+      const cardMatches = card && originalLinks.some((link) => (link.closest('.normal') || link.closest('div.memo')) === card && !link.closest('.memo-card'));
+      const lifecycle = window.__learnXFlomoDetailLifecycle;
+      const clickBoundPanel = !routeMatches && originalLinks.length === 0 && primaryRoots.length === 1 &&
+        lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+      return Boolean(!routeConflicts && !primaryConflict && (routeMatches || cardMatches || clickBoundPanel) && card?.querySelector('div.tiptap.ProseMirror'));
     }, { id: longest.memoId, expectedBodySource, expectedVisibleBody }, { timeout: 5000 });
     let detail = await editorState({ id: longest.memoId, expectedBodySource, expectedVisibleBody });
     if (!detail.found) throw new Error('detail-link-unresolved');
@@ -1714,9 +1847,17 @@ try {
       const card = primaryRoots.length === 1 ? primaryRoots[0]
         : matchingRoots.length === 1 ? matchingRoots[0]
           : (!matchingRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      const button = routeConflicts ? null : card?.querySelector('button.cancel-btn');
+      const primaryConflict = primaryRoots.some((root) => [...root.querySelectorAll('a.time[href*="memo_id="]')]
+        .filter((link) => link.closest('.normal') === root && !link.closest('.memo-card'))
+        .some((link) => { try { return new URL(link.href).searchParams.get('memo_id') !== id; } catch { return true; } }));
+      const cardMatches = card && originalLinks.some((link) => (link.closest('.normal') || link.closest('div.memo')) === card && !link.closest('.memo-card'));
+      const lifecycle = window.__learnXFlomoDetailLifecycle;
+      const clickBoundPanel = !routeMatches && originalLinks.length === 0 && primaryRoots.length === 1 &&
+        lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+      const button = routeConflicts || primaryConflict || (!routeMatches && !cardMatches && !clickBoundPanel) ? null : card?.querySelector('button.cancel-btn');
       if (!button) return false;
       button.click();
+      try { window.__learnXFlomoDetailLifecycle?.finish(); } catch {}
       return true;
     }, { id: longest.memoId, expectedBodySource, expectedVisibleBody });
     if (!canceled) {
@@ -1738,7 +1879,14 @@ try {
       const card = primaryRoots.length === 1 ? primaryRoots[0]
         : matchingRoots.length === 1 ? matchingRoots[0]
           : (!matchingRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      return Boolean(!routeConflicts && (primaryRoots.length === 1 || originalLinks.length || routeMatches) && card && !card.querySelector('div.tiptap.ProseMirror'));
+      const primaryConflict = primaryRoots.some((root) => [...root.querySelectorAll('a.time[href*="memo_id="]')]
+        .filter((link) => link.closest('.normal') === root && !link.closest('.memo-card'))
+        .some((link) => { try { return new URL(link.href).searchParams.get('memo_id') !== id; } catch { return true; } }));
+      const cardMatches = card && originalLinks.some((link) => (link.closest('.normal') || link.closest('div.memo')) === card && !link.closest('.memo-card'));
+      const lifecycle = window.__learnXFlomoDetailLifecycle;
+      const clickBoundPanel = !routeMatches && originalLinks.length === 0 && primaryRoots.length === 1 &&
+        lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+      return Boolean(!routeConflicts && !primaryConflict && (routeMatches || cardMatches || clickBoundPanel) && card && !card.querySelector('div.tiptap.ProseMirror'));
     }, { id: longest.memoId, expectedBodySource, expectedVisibleBody }, { timeout: 10000 });
     if (!textMatches) throw new Error('detail-body-mismatch');
     detailVerification = { verified: true, memoId: longest.memoId, bodyLength: expectedVisibleBody.length,
@@ -1817,6 +1965,17 @@ try {
           hasCountLabel: Boolean(label),
           libraryCount: lines[1]?.trim() === '笔记' && Number.isInteger(count) ? count : null,
           memoCardCount: [...document.querySelectorAll('div.memo')].filter((card) => !card.querySelector('.input-box .tiptap, .input-box [contenteditable="true"]')).length,
+          ...(window.__learnXFlomoDetailLifecycle ? { click: (() => {
+            const lifecycle = window.__learnXFlomoDetailLifecycle;
+            lifecycle.finish();
+            return { observerInstalled: lifecycle.observerInstalled, clickObserved: lifecycle.clickObserved,
+              clickTargetMatches: lifecycle.clickTargetMatches, clickTrusted: lifecycle.clickTrusted, clickAtMs: lifecycle.clickAtMs,
+              sheetAdded: lifecycle.sheetAdded, sheetRemoved: lifecycle.sheetRemoved,
+              sheetVisibleObserved: lifecycle.sheetVisibleObserved, sheetHiddenAfterVisible: lifecycle.sheetHiddenAfterVisible,
+              sheetVisibilityMutationObserved: lifecycle.sheetVisibilityMutationObserved,
+              firstVisibleAtMs: lifecycle.firstVisibleAtMs, firstHiddenAfterVisibleAtMs: lifecycle.firstHiddenAfterVisibleAtMs,
+              firstVisibilityMutationAtMs: lifecycle.firstVisibilityMutationAtMs };
+          })() } : {}),
           loadingVisible: loading,
           emptyStateVisible: [...document.querySelectorAll('p,span,div')].some((item) => item.children.length === 0 && ["暂无笔记", "还没有笔记", "没有笔记"].includes((item.innerText || '').trim())),
           loginIndicator: Boolean(document.querySelector('input[type="password"],form[action*="login"],.login-form,[data-page*="login"]')),
@@ -1861,6 +2020,7 @@ try {
       }, detailTargetId);
     } catch {}
   }
+  if (detailClickDiagnostics) pageDiagnostics = { ...(pageDiagnostics || {}), click: { ...(pageDiagnostics?.click || {}), ...detailClickDiagnostics } };
   const taskOwnership = taskSpaceBound ? task.ownership : null;
   const taskSpaceId = taskSpaceBound && taskOwnership === 'agent' && Number.isSafeInteger(taskSpaceIdentity) ? taskSpaceIdentity : null;
   const taskSpaceName = taskSpaceBound && typeof task?.name === 'string' ? task.name : null;

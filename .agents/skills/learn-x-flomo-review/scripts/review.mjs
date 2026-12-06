@@ -752,7 +752,7 @@ function cardBody(note) {
     } else {
       if (parts.length) {
         if (pendingBreaks) appendParagraphBreaks();
-        else append(inList ? '\n' : '<br>', true);
+        else append(inList ? '\n' : '<br>', !inList);
       }
       append(text);
       inList = false;

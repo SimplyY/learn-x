@@ -122,8 +122,23 @@ const cardMessage = (card, extra = {}) => message({ msg_type: 'interactive', con
 const cardMarkup = (card) => `<card title="${card.header.title.content}" subtitle="${card.header.subtitle.content}">\n${card.body.elements.map(element => element.tag === 'hr' ? '---' : element.content).join('\n')}\n</card>`;
 const larkCardMarkup = (card) => cardMarkup(card).replace(/<br>/g, '\n');
 const generatedBreaks = (card, elementIndex, occurrences) => {
-  const offsets = [...card.body.elements[elementIndex].content.matchAll(/<br>/g)].map(match => match.index);
-  return [{ elementIndex, offsets: occurrences.map(index => offsets[index]) }];
+  const matches = [...card.body.elements[elementIndex].content.matchAll(/<br>/g)];
+  const selected = new Set(occurrences);
+  const offsets = [];
+  let matchIndex = 0;
+  while (matchIndex < matches.length) {
+    if (!selected.has(matchIndex)) { matchIndex++; continue; }
+    const start = matches[matchIndex].index;
+    let end = start + 4;
+    let nextIndex = matchIndex + 1;
+    while (nextIndex < matches.length && selected.has(nextIndex) && matches[nextIndex].index === end) {
+      end += 4;
+      nextIndex++;
+    }
+    offsets.push(start, end);
+    matchIndex = nextIndex;
+  }
+  return [{ elementIndex, offsets }];
 };
 const cardMarkupMessage = (card, extra = {}) => message({ msg_type: 'interactive', content: cardMarkup(card), resources: [], ...extra });
 
@@ -315,6 +330,20 @@ test('card-only send accepts lark-cli line-break rendering without changing outb
   assert.match(outboundContent, /<br>/);
   assert.equal(result.cardContentSha256, cardContentSha256(card));
   assert.equal(result.cardReadbackSha256, createHash('sha256').update(larkCardMarkup(card)).digest('hex'));
+  assert.equal(result.readback, true);
+});
+
+test('card-only send accepts rendered readback that drops literal nbsp entities', async () => {
+  const card = reviewCard('回顾日期：2026-12-02&nbsp;正文<br>第二段');
+  const cardReadbackBreaks = generatedBreaks(card, 0, [0]);
+  const result = await sendRecommendation({ chatId, card, idempotencyKey, botSenderId: appId, runCli: async args => {
+    if (args[1] === '+messages-send') return envelope({ message_id: 'om_root', chat_id: chatId });
+    if (args[1] === '+messages-mget') {
+      const rendered = cardMarkup(card).replace(/<br>/g, '\n').replace(/&nbsp;/g, '');
+      return envelope({ messages: [cardMarkupMessage(card, { content: rendered })] });
+    }
+    throw Error('unexpected-call');
+  }, cardReadbackBreaks });
   assert.equal(result.readback, true);
 });
 
@@ -743,6 +772,26 @@ test('card recovery accepts lark-cli line-break rendering and still rejects chan
   assert.equal(recovered.status, 'delivered');
   assert.equal(recovered.cardContentSha256, batch.cardContentSha256);
   assert.equal(recovered.cardReadbackSha256, createHash('sha256').update(larkCardMarkup(card)).digest('hex'));
+  await assert.rejects(recoverRecommendation({ ...batch, expectedCard: card, dateMarker: '回顾日期：2026-10-06', runCli: async args => {
+    assert.equal(args[1], '+messages-mget');
+    reads++;
+    return envelope({ messages: [cardMarkupMessage(card, { content: larkCardMarkup(card).replace('原始内容', '已修改内容') })] });
+  } }), { code: 'message-content-hash-mismatch', uncertain: true });
+  assert.equal(reads, 2);
+});
+
+test('card recovery uses semantic fallback when break metadata offsets are invalid and still rejects changed content', async () => {
+  const card = reviewCard('回顾日期：2026-10-06<br><br>原始内容');
+  const invalidBreaks = [{ ...generatedBreaks(card, 0, [0, 1])[0], offsets: [999, 1] }];
+  const batch = { date: '2026-10-06', status: 'needs_review', chatId, messageId: 'om_root', botSenderId: appId, idempotencyKey, card, cardReadbackBreaks: invalidBreaks, cardContentSha256: cardContentSha256(card), items: [] };
+  let reads = 0;
+  const runCli = async args => {
+    assert.equal(args[1], '+messages-mget');
+    reads++;
+    return envelope({ messages: [cardMarkupMessage(card, { content: larkCardMarkup(card) })] });
+  };
+  const recovered = await recoverRecommendation({ ...batch, expectedCard: card, dateMarker: '回顾日期：2026-10-06', runCli });
+  assert.equal(recovered.status, 'delivered');
   await assert.rejects(recoverRecommendation({ ...batch, expectedCard: card, dateMarker: '回顾日期：2026-10-06', runCli: async args => {
     assert.equal(args[1], '+messages-mget');
     reads++;

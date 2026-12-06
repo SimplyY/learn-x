@@ -298,6 +298,20 @@ test("the full-snapshot entry point validates once and stages its browser result
   assert.equal(staged.snapshot.detailVerification.bodyHash, flomoBodyHash(record.bodyText));
 });
 
+test("a scan with any unresolved library gap cannot be staged for activation", async (t) => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "learn-x-flomo-partial-stage-"));
+  t.after(() => rm(repoRoot, { recursive: true, force: true }));
+  const partial = fullScan([sourceRecord("memo-partial", "synthetic fixture only")], {
+    libraryCount: 2,
+    termination: {
+      reason: "stable-bottom-with-accepted-count-gap", enumerationComplete: true,
+      expectedCount: 2, observedUniqueIds: 1, missingCount: 1,
+      stableScrollPasses: 2, atBottom: true, hasMore: false, loading: false,
+    },
+  });
+  await assert.rejects(writeStagedOnlineFlomoSnapshot(repoRoot, partial), /flomo-full-scan-coverage-incomplete/);
+});
+
 test("rejects full-snapshot storage outside the project before scanning or staging", async (t) => {
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), "learn-x-flomo-storage-project-"));
   const outsideRoot = await mkdtemp(path.join(os.tmpdir(), "learn-x-flomo-storage-outside-"));
@@ -353,9 +367,14 @@ test("surfaces an accepted omission and coverage ratio in snapshot and preview",
   assert.doesNotMatch(preview, /UI 笔记总数与稳定 ID 集一致/);
 });
 
-function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, detailRecord, detailEditorText, detailEditorInnerText, listEditorText, detailSheetHasLink = true, detailPageUrl, detailCardUsesMemoClass = true, detailSheetHasRelatedDuplicateLink = false, truncateVisibleBodyAt, editorUnavailable = false, cancelUnavailable = false, foldFirst = false, foldNext = false, gotoError, initialPageState, initialTailLoader = false, offscreenLongestLink = false, relativeTimeLinkHrefs = false, taskSpaceName }) {
+function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, detailRecord, detailEditorText, detailEditorInnerText, listEditorText, detailSheetHasLink = true, detailLinkUrl, changeDetailLinkAfterWait, detailPageUrl, detailCardUsesMemoClass = true, detailSheetHasRelatedDuplicateLink = false, truncateVisibleBodyAt, editorUnavailable = false, cancelUnavailable = false, foldFirst = false, foldNext = false, gotoError, initialPageState, initialTailLoader = false, offscreenLongestLink = false, blockTargetScroll = false, detailClickMode = "normal", relativeTimeLinkHrefs = false, failDiagnosticsEvaluation = false, taskSpaceName }) {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://v.flomoapp.com/mine" });
   const { document, window } = dom.window;
+  let lifecycleDisconnects = 0;
+  const NativeMutationObserver = window.MutationObserver;
+  window.MutationObserver = class extends NativeMutationObserver {
+    disconnect() { lifecycleDisconnects += 1; super.disconnect(); }
+  };
   Object.defineProperty(dom.window.Element.prototype, "innerText", {
     configurable: true,
     get() {
@@ -383,6 +402,7 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
   let finished = 0;
   let gotoCount = 0;
   let semanticClickCalls = 0;
+  let transientSheetObserved = false;
   let lastSemanticClickHref = null;
   let targetLinkScrolled = false;
   let doubleClickCalls = 0;
@@ -398,6 +418,11 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
     const timeLink = card.querySelector("a.time");
     timeLink?.addEventListener("click", (event) => {
       event.preventDefault();
+      if (["style-flash", "style-sync-flash"].includes(detailClickMode)) {
+        document.querySelector(".memo-detail-sheet").style.display = "block";
+        if (detailClickMode === "style-sync-flash") document.querySelector(".memo-detail-sheet").style.display = "none";
+        return;
+      }
       if (detailRecord?.memoId !== record.memoId || document.querySelector(".memo-detail-sheet")) return;
       scanPhase = "detail";
       window.history.pushState({}, "", detailPageUrl || detailRecord.url);
@@ -406,7 +431,7 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
       sheet.getBoundingClientRect = () => ({ top: 0, bottom: 100, left: 0, right: 400, width: 400, height: 100 });
       const detailCard = document.createElement("div");
       detailCard.className = detailCardUsesMemoClass ? "memo normal" : "normal";
-      const detailLink = detailSheetHasLink ? `<a class="time" href="${detailRecord.url}">${detailRecord.timeText}</a>` : "";
+      const detailLink = detailSheetHasLink ? `<a class="time" href="${detailLinkUrl || detailRecord.url}">${detailRecord.timeText}</a>` : "";
       detailCard.innerHTML = `${detailLink}<div class="display"><div class="mainContent"><div class="content copy-allowed richText">${detailRecord.bodyMarkup ?? detailRecord.bodyText}</div>${detailRecord.imageMarkup ?? ""}</div></div>`;
       const detailBody = detailCard.querySelector(".richText");
       detailBody.getBoundingClientRect = () => ({ top: 150, bottom: 230, left: 0, right: 400, width: 400, height: 80 });
@@ -421,6 +446,7 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
         sheet.append(relatedCard);
       }
       document.body.append(sheet);
+      if (detailClickMode === "transient-sheet") { transientSheetObserved = true; sheet.remove(); }
     });
     if (timeLink) {
       timeLink.getBoundingClientRect = () => {
@@ -428,7 +454,7 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
         return { top: offscreen ? -65_920 : 70, bottom: offscreen ? -65_900 : 90, left: 250, right: 350, width: 100, height: 20 };
       };
       timeLink.scrollIntoView = () => {
-        if (offscreenLongestLink && record.memoId === detailRecord?.memoId) targetLinkScrolled = true;
+        if (offscreenLongestLink && !blockTargetScroll && record.memoId === detailRecord?.memoId) targetLinkScrolled = true;
       };
     }
     card.getBoundingClientRect = () => ({ top: index * 100, bottom: index * 100 + 80, left: 0, right: 400, width: 400, height: 80 });
@@ -480,6 +506,13 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
       list.append(loading);
     }
     document.body.append(list);
+    if (["style-flash", "style-sync-flash"].includes(detailClickMode)) {
+      const sheet = document.createElement("div");
+      sheet.className = "memo-detail-sheet";
+      sheet.style.display = "none";
+      sheet.getBoundingClientRect = () => ({ top: 0, bottom: 100, left: 0, right: 400, width: 400, height: 100 });
+      document.body.append(sheet);
+    }
     if (items.length === 0 && count === 0) {
       const empty = document.createElement("p");
       empty.innerText = "暂无笔记";
@@ -534,10 +567,15 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
     },
     async waitForLoadState() {},
     async evaluate(fn, argument) {
+      if (failDiagnosticsEvaluation && String(fn).includes("const targetListLinkVisible")) throw new Error("diagnostic page unavailable");
       return fn(argument);
     },
     async click(selector) {
       semanticClickCalls += 1;
+      if (detailClickMode === "missed-click") {
+        document.querySelector(".memos").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+        return;
+      }
       const nth = selector.match(/^(.*) >> nth=(-?\d+)$/);
       const matches = [...document.querySelectorAll(nth?.[1] || selector)];
       const index = nth ? Number(nth[2]) < 0 ? matches.length + Number(nth[2]) : Number(nth[2]) : 0;
@@ -549,6 +587,11 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
       if (!rect || rect.top < 0 || rect.bottom > window.innerHeight) throw new Error("selector target is outside the viewport");
       lastSemanticClickHref = link.href;
       link.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+      if (detailClickMode === "style-flash") {
+        await Promise.resolve();
+        document.querySelector(".memo-detail-sheet").style.display = "none";
+        await Promise.resolve();
+      }
     },
     mouse: {
       async click(x, y) {
@@ -566,7 +609,10 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
     async waitForFunction(fn, argument, options = {}) {
       const attempts = options.timeout === 5000 ? 3 : 8;
       for (let index = 0; index < attempts; index += 1) {
-        if (fn(argument)) return true;
+        if (fn(argument)) {
+          if (changeDetailLinkAfterWait && options.timeout === 120000) document.querySelector('.memo-detail-sheet a.time').href = changeDetailLinkAfterWait;
+          return true;
+        }
         advance();
       }
       throw new Error(`Timeout ${options.timeout || 30000} ms exceeded`);
@@ -588,6 +634,8 @@ function makeBrowserHarness({ initialRecords, nextRecords = [], libraryCount, de
     get finished() { return finished; },
     get gotoCount() { return gotoCount; },
     get semanticClickCalls() { return semanticClickCalls; },
+    get lifecycleDisconnects() { return lifecycleDisconnects; },
+    get transientSheetObserved() { return transientSheetObserved; },
     get lastSemanticClickHref() { return lastSemanticClickHref; },
     get doubleClickCalls() { return doubleClickCalls; },
     get editorOpenedInDetailSheet() { return editorOpenedInDetailSheet; },
@@ -704,6 +752,7 @@ test("full browser scan opens the longest note through its original time link an
   assert.equal(result.detailVerification.verified, true);
   assert.equal(result.detailVerification.method, "original-link-detail-sheet-tiptap-prosemirror");
   assert.equal(harness.doubleClickCalls, 1, "the full editor is opened through the browser's real double-click helper");
+  assert.ok(harness.lifecycleDisconnects > 0, "the transient-panel observer is disconnected after detail verification");
   assert.doesNotThrow(() => validateFullFlomoScan(result));
   assert.equal(harness.finished, 1);
 });
@@ -907,7 +956,7 @@ test("longest-note detail binds a relative panel link to its non-memo full-body 
   assert.equal(result.detailVerification.bodyHash, flomoBodyHash(body));
 });
 
-test("longest-note detail binds the unique primary panel root after an exact list-link click", async (t) => {
+test("route-less longest-note detail without a memo link is accepted only after the editor matches the exact list body", async (t) => {
   const body = `无路由 ID 的主详情卡。${"编辑器完整正文。".repeat(14)}`;
   const memo = sourceRecord("memo-primary-detail", body);
   const { result, harness } = await runBrowserScan(t, {
@@ -926,6 +975,25 @@ test("longest-note detail binds the unique primary panel root after an exact lis
   assert.equal(result.detailVerification.bodyHash, flomoBodyHash(body));
 });
 
+test("route-less longest-note detail without a memo link rejects a mismatched editor body", async (t) => {
+  const body = `列表完整正文。${"预期内容。".repeat(14)}`;
+  const memo = sourceRecord("memo-primary-detail-mismatch", body);
+  const { result, harness } = await runBrowserScan(t, {
+    initialRecords: [memo],
+    libraryCount: 1,
+    detailRecord: memo,
+    detailEditorText: `${body}不一致`,
+    detailCardUsesMemoClass: false,
+    detailSheetHasLink: false,
+    detailSheetHasRelatedDuplicateLink: true,
+    detailPageUrl: "https://v.flomoapp.com/mine/",
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "detail-body-mismatch");
+  assert.equal(harness.editorOpenedInDetailSheet, true);
+  assert.doesNotMatch(JSON.stringify(result), /memo-primary-detail-mismatch|列表完整正文|预期内容|不一致/);
+});
+
 test("route-less primary detail editor must match the exact list body", async (t) => {
   const listBody = `列表版本。${"列表内容。".repeat(10)}`;
   const detailBody = `详情版本。${"已变化内容。".repeat(10)}`;
@@ -936,7 +1004,7 @@ test("route-less primary detail editor must match the exact list body", async (t
     detailRecord: memo,
     detailEditorText: detailBody,
     detailCardUsesMemoClass: false,
-    detailSheetHasLink: false,
+    detailSheetHasLink: true,
     detailSheetHasRelatedDuplicateLink: true,
     detailPageUrl: "https://v.flomoapp.com/mine/",
   });
@@ -993,7 +1061,141 @@ test("longest-note detail rejects an unrelated route and reports only structural
     cardBodyPresent: true,
   });
   assert.doesNotMatch(JSON.stringify(result), /memo-route-bound|隐私正文/);
+  assert.equal(harness.semanticClickCalls, 1);
   assert.equal(harness.finished, 0);
+});
+
+test("click evidence survives when the failed page cannot be inspected", async (t) => {
+  const memo = sourceRecord("memo-private", "synthetic body");
+  const { result } = await runBrowserScan(t, {
+    initialRecords: [memo], libraryCount: 1, detailRecord: memo,
+    detailPageUrl: "https://v.flomoapp.com/mine/?memo_id=other",
+    failDiagnosticsEvaluation: true,
+  });
+  assert.equal(result.error, "detail-link-unresolved");
+  assert.equal(result.pageDiagnostics.click.hitTestSupported, false);
+  assert.equal(result.pageDiagnostics.click.targetHit, false);
+  assert.equal(result.pageDiagnostics.click.scrollChanged, false);
+  assert.doesNotMatch(JSON.stringify(result), /memo-private|synthetic body/);
+});
+
+test("synthetic missed click and transient panel share a terminal error but lifecycle flags distinguish them", async (t) => {
+  const memo = sourceRecord("synthetic-target", "synthetic text");
+  const scenarios = [];
+  for (const detailClickMode of ["missed-click", "transient-sheet"]) {
+    const { result, harness } = await runBrowserScan(t, {
+      initialRecords: [memo], libraryCount: 1, detailRecord: memo,
+      detailClickMode, detailPageUrl: "https://v.flomoapp.com/mine/",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "detail-link-unresolved");
+    assert.equal(result.stage, "wait-longest-note");
+    assert.equal(result.pageDiagnostics.detail.sheetVisible, false);
+    assert.equal(harness.transientSheetObserved, detailClickMode === "transient-sheet");
+    assert.equal(result.pageDiagnostics.click.sheetAdded, detailClickMode === "transient-sheet");
+    assert.equal(result.pageDiagnostics.click.sheetRemoved, detailClickMode === "transient-sheet");
+    assert.doesNotMatch(JSON.stringify(result), /synthetic-target|synthetic text/);
+    scenarios.push({
+      stage: result.stage, error: result.error, visible: result.pageDiagnostics.detail.sheetVisible,
+      clickObserved: result.pageDiagnostics.click.clickObserved,
+      clickTargetMatches: result.pageDiagnostics.click.clickTargetMatches,
+      sheetAdded: result.pageDiagnostics.click.sheetAdded,
+      sheetRemoved: result.pageDiagnostics.click.sheetRemoved,
+      sheetVisibleObserved: result.pageDiagnostics.click.sheetVisibleObserved,
+      visibilityMutationObserved: result.pageDiagnostics.click.sheetVisibilityMutationObserved,
+    });
+  }
+  assert.equal(scenarios[0].stage, scenarios[1].stage);
+  assert.equal(scenarios[0].error, scenarios[1].error);
+  assert.equal(scenarios[0].visible, scenarios[1].visible);
+  assert.equal(scenarios[0].clickObserved, true);
+  assert.equal(scenarios[0].clickTargetMatches, false);
+  assert.equal(scenarios[0].sheetAdded, false);
+  assert.equal(scenarios[1].clickTargetMatches, true);
+  assert.equal(scenarios[1].sheetAdded, true);
+  assert.equal(scenarios[1].sheetRemoved, true);
+  assert.notDeepEqual(scenarios[0], scenarios[1]);
+});
+
+test("synthetic scroll that cannot bring the target into view fails before clicking", async (t) => {
+  const memo = sourceRecord("synthetic-target", "synthetic text");
+  const { result, harness } = await runBrowserScan(t, {
+    initialRecords: [memo], libraryCount: 1, detailRecord: memo,
+    offscreenLongestLink: true, blockTargetScroll: true,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "detail-link-unresolved");
+  assert.equal(result.stage, "click-longest-note");
+  assert.equal(harness.semanticClickCalls, 0);
+  assert.equal(result.pageDiagnostics.click.scrollChanged, false);
+  assert.ok(Number.isSafeInteger(result.pageDiagnostics.click.scrollAtMs));
+  assert.ok(Number.isSafeInteger(result.pageDiagnostics.click.hitAtMs));
+  assert.ok(result.pageDiagnostics.click.hitAtMs >= result.pageDiagnostics.click.scrollAtMs);
+});
+
+test("synthetic probe distinguishes an existing panel briefly shown from a click landing elsewhere", async (t) => {
+  const memo = sourceRecord("synthetic-private-id", "synthetic private text");
+  const evidence = [];
+  for (const detailClickMode of ["style-flash", "missed-click"]) {
+    const { result } = await runBrowserScan(t, {
+      initialRecords: [memo], libraryCount: 1, detailRecord: memo,
+      detailClickMode, detailPageUrl: "https://v.flomoapp.com/mine/",
+    });
+    assert.equal(result.ok, false);
+    const click = result.pageDiagnostics.click;
+    assert.equal(click.observerInstalled, true);
+    assert.equal(click.clickObserved, true);
+    assert.equal(click.clickTargetMatches, detailClickMode === "style-flash");
+    assert.equal(click.sheetVisibleObserved, detailClickMode === "style-flash");
+    assert.equal(click.sheetHiddenAfterVisible, detailClickMode === "style-flash");
+    assert.ok(Number.isSafeInteger(click.clickAtMs) && click.clickAtMs >= 0);
+    if (detailClickMode === "style-flash") {
+      assert.ok(Number.isSafeInteger(click.firstVisibleAtMs));
+      assert.ok(Number.isSafeInteger(click.firstHiddenAfterVisibleAtMs));
+      assert.ok(click.firstHiddenAfterVisibleAtMs >= click.firstVisibleAtMs);
+    }
+    assert.doesNotMatch(JSON.stringify(click), /synthetic-private-id|synthetic private text|https?:|<[^>]+>/);
+    evidence.push(click);
+  }
+  assert.notEqual(evidence[0].sheetVisibleObserved, evidence[1].sheetVisibleObserved);
+});
+
+test("a same-task style flash is reported as a visibility mutation rather than a confirmed visible frame", async (t) => {
+  const memo = sourceRecord("synthetic-private-id", "synthetic private text");
+  const { result } = await runBrowserScan(t, {
+    initialRecords: [memo], libraryCount: 1, detailRecord: memo, detailClickMode: "style-sync-flash",
+  });
+  const click = result.pageDiagnostics.click;
+  assert.equal(result.ok, false);
+  assert.equal(click.sheetVisibilityMutationObserved, true);
+  assert.equal(click.sheetVisibleObserved, false);
+  assert.ok(Number.isSafeInteger(click.firstVisibilityMutationAtMs));
+});
+
+test("detail rejects an explicit different memo link even when its body matches", async (t) => {
+  const body = "same synthetic text";
+  const memo = sourceRecord("memo-intended", body);
+  const unrelated = sourceRecord("memo-unrelated", body);
+  const { result, harness } = await runBrowserScan(t, {
+    initialRecords: [memo], libraryCount: 1, detailRecord: memo, detailEditorText: body,
+    detailPageUrl: "https://v.flomoapp.com/mine/", detailLinkUrl: unrelated.url,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "detail-link-unresolved");
+  assert.equal(harness.editorOpenedInDetailSheet, false);
+});
+
+test("detail identity is rechecked after the panel wait and before opening an editor", async (t) => {
+  const body = "same synthetic text";
+  const memo = sourceRecord("memo-intended", body);
+  const unrelated = sourceRecord("memo-unrelated", body);
+  const { result, harness } = await runBrowserScan(t, {
+    initialRecords: [memo], libraryCount: 1, detailRecord: memo, detailEditorText: body,
+    detailPageUrl: "https://v.flomoapp.com/mine/", changeDetailLinkAfterWait: unrelated.url,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "detail-link-unresolved");
+  assert.equal(harness.editorOpenedInDetailSheet, false);
 });
 
 test("full browser scan fails closed when the independent TipTap editor cannot be opened", async (t) => {

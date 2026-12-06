@@ -84,6 +84,7 @@ test("formats long-body mismatch diagnostics without exposing memo IDs or text",
   const error = Object.assign(new Error("ego-detail-body-mismatch"), {
     stage: "cancel-longest-editor",
     taskSpaceId: 101,
+    pageDiagnostics: { click: { hitTestSupported: true, targetHit: false, sheetAdded: true, sheetRemoved: true, clickObserved: true, clickTargetMatches: false, clickAtMs: 12, firstVisibleAtMs: 180001, bodyText: "private memo text", url: "https://private.test/id", html: "<private>" } },
     detailMismatch: {
       expectedLength: 10329,
       editorInnerLength: 10773,
@@ -101,6 +102,7 @@ test("formats long-body mismatch diagnostics without exposing memo IDs or text",
   });
   const output = formatCliError(error);
   const details = JSON.parse(output.slice(output.indexOf("{")).trim());
+  assert.deepEqual(details.pageDiagnostics.click, { hitTestSupported: true, targetHit: false, clickObserved: true, clickTargetMatches: false, sheetAdded: true, sheetRemoved: true, clickAtMs: 12 });
   assert.deepEqual(details.bodyMismatch, {
     expectedLength: 10329,
     editorInnerLength: 10773,
@@ -112,7 +114,7 @@ test("formats long-body mismatch diagnostics without exposing memo IDs or text",
       editorMiddleKinds: { whitespace: 1047, zeroWidth: 0, han: 7956, latinOrDigit: 50, other: 1693 },
     },
   });
-  assert.doesNotMatch(output, /private-memo-id|private memo text|must not print/);
+  assert.doesNotMatch(output, /private-memo-id|private memo text|must not print|private\.test|<private>/);
 });
 
 test("CLI help exits without starting a Flomo collection", async (t) => {
@@ -483,7 +485,7 @@ test("keeps a safe Ego CLI stage when the runner exits before writing its result
   }
 });
 
-test("classifies Ego Lite startup blocked by the default agent sandbox", async (t) => {
+test("records generic Ego Lite runner startup failure without attributing its help text to the sandbox", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-flomo-cli-sandbox-startup-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const bin = path.join(root, "bin");
@@ -495,6 +497,26 @@ test("classifies Ego Lite startup blocked by the default agent sandbox", async (
     await assert.rejects(scanFlomoWithEgo({ mode: "full", repoRoot: root }), (error) => {
       assert.equal(error.message, "ego-browser-scan-failed");
       assert.equal(error.stage, "ego-cli-runner-startup-exit-1");
+      assert.equal(error.stderr, undefined);
+      return true;
+    });
+  } finally {
+    process.env.PATH = previousPath;
+  }
+});
+
+test("Full Access advice alone does not identify an Ego Lite runner startup failure", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-flomo-cli-full-access-advice-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(path.join(bin, "ego-browser"), "#!/bin/sh\nprintf '%s\\n' 'Agent note: if ego-browser runs in the default agent sandbox, retry with Full Access. Otherwise launch ego lite manually.' >&2\nexit 4\n", { mode: 0o700 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${previousPath || ""}`;
+  try {
+    await assert.rejects(scanFlomoWithEgo({ mode: "full", repoRoot: root }), (error) => {
+      assert.equal(error.message, "ego-browser-scan-failed");
+      assert.equal(error.stage, "ego-cli-exit-4");
       assert.equal(error.stderr, undefined);
       return true;
     });
