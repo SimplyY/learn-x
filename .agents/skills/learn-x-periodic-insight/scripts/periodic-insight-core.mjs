@@ -387,6 +387,7 @@ async function collectFlomo({ repoRoot, historyRange, tz, targetStartMonth, inve
     const filePath = `${dir}/flomo.md`;
     const content = await readOptional(path.join(repoRoot, filePath));
     if (content === null) continue;
+    const occurrences = new Map();
     for (const memo of parseFlomoMemos(content)) {
       const created = zonedTimeToUtc(memo.dateStr, memo.timeStr, tz);
       const cleaned = cleanFlomoMemoBody(memo.body);
@@ -396,8 +397,10 @@ async function collectFlomo({ repoRoot, historyRange, tz, targetStartMonth, inve
       if (reason) { pushExcluded(filePath, reason, memo, cleaned.length); record("excluded", reason); continue; }
       if (!cleaned) { pushExcluded(filePath, "empty-or-placeholder", memo, 0); record("excluded", "empty-or-placeholder"); continue; }
       const key = `${memo.dateStr} ${memo.timeStr}|${cleaned.replace(/\s+/g, "")}`;
-      if (seen.has(key)) { pushExcluded(filePath, "duplicate", memo, cleaned.length); record("excluded", `duplicate-of:${seen.get(key)}`); continue; }
-      seen.set(key, filePath);
+      const occurrence = (occurrences.get(key) || 0) + 1;
+      occurrences.set(key, occurrence);
+      const prior = seen.get(key);
+      if (prior && occurrence <= prior.count) { pushExcluded(filePath, "duplicate", memo, cleaned.length); record("excluded", `duplicate-of:${prior.path}`); continue; }
       if (created < historyRange.start || created > historyRange.end) { const outside = created > historyRange.end ? "after-target" : "outside-range"; pushExcluded(filePath, outside, memo, cleaned.length); record("excluded", outside); continue; }
       const tags = extractFlomoTags(cleaned);
       const monthId = monthIdOfDateStr(memo.dateStr);
@@ -409,9 +412,10 @@ async function collectFlomo({ repoRoot, historyRange, tz, targetStartMonth, inve
       else if (monthId >= recentFrom && monthId <= targetStartMonth) { tier = 3; kind = "flomo-recent"; order = newestFirst; }
       else if (olderKeepReason(tags)) { const manual = tags.some((tag) => OLDER_FLOMO_TAG_PREFIXES.slice(0, 3).includes(tag.split("/")[0])); tier = 4; kind = "flomo-older"; order = (manual ? 0 : 1e15) + newestFirst; }
       else { pushExcluded(filePath, "older-low-signal", memo, cleaned.length); record("excluded", "older-low-signal", { tags }); continue; }
-      units.push({ id: `flomo:${key}`, type: "flomo", kind, tier, phase: 4, order, path: filePath, dateBasis: memo.dateStr, memo: { label: `${memo.dateStr} ${memo.timeStr}`.trim(), body: cleaned } });
+      units.push({ id: `flomo:${key}:${occurrence}`, type: "flomo", kind, tier, phase: 4, order, path: filePath, dateBasis: memo.dateStr, memo: { label: `${memo.dateStr} ${memo.timeStr}`.trim(), body: cleaned } });
       record("included", null, { tier, kind, tags });
     }
+    for (const [key, count] of occurrences) if (!seen.has(key) || count > seen.get(key).count) seen.set(key, { path: filePath, count });
   }
   excluded.push(...memoExcluded.values());
 }

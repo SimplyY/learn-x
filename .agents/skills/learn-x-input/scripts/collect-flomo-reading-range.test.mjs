@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { collectFlomoReadingRange } from "./collect-flomo-reading-range.mjs";
+import { collectFlomoReadingRange, readActiveFlomoSnapshot } from "./collect-flomo-reading-range.mjs";
 import { storeReadingBatch } from "../../learn-x-reading/scripts/store-reading.mjs";
+import { createFlomoExportSnapshot, parseOfficialFlomoHtml } from "./lib/flomo-official-export.mjs";
 
 async function prepareSnapshot(root, records, coverage = { status: "complete", expectedCount: records.length, observedCount: records.length, omittedCount: 0 }) {
   const storageRoot = path.join(root, "04_output/_dist/flomo-review/online-full");
@@ -112,4 +113,55 @@ test("fails closed on body hash mismatch and incomplete snapshot coverage", asyn
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("active snapshot reader rejects traversal, linked directories and unsafe private modes", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-flomo-path-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await prepareSnapshot(root, []);
+  const storage = path.join(root, "04_output/_dist/flomo-review/online-full");
+  const statePath = path.join(storage, "storage-mode.json");
+  const state = { schemaVersion: 1, sourceMode: "flomo-online-full", activeSnapshotId: "snapshot-1", activeSnapshotPath: "snapshots/snapshot-1.json" };
+  await writeFile(statePath, JSON.stringify({ ...state, activeSnapshotPath: "snapshots/../../outside.json" }));
+  await assert.rejects(readActiveFlomoSnapshot({ root }), /flomo-reading-active-snapshot-invalid/);
+  await writeFile(statePath, JSON.stringify(state));
+  await chmod(statePath, 0o644);
+  await assert.rejects(readActiveFlomoSnapshot({ root }), /flomo-reading-path-not-private/);
+  await chmod(statePath, 0o600);
+  await chmod(path.join(storage, "snapshots"), 0o755);
+  await assert.rejects(readActiveFlomoSnapshot({ root }), /flomo-reading-path-not-private/);
+  await chmod(path.join(storage, "snapshots"), 0o700);
+  await rename(path.join(storage, "snapshots"), path.join(storage, "real-snapshots"));
+  await symlink("real-snapshots", path.join(storage, "snapshots"));
+  await assert.rejects(readActiveFlomoSnapshot({ root }), /flomo-reading-path-symlink/);
+});
+
+test("export reading preview retains same-second twins but cannot issue persistent IDs without a verified ledger", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-export-reading-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const memo = `<div class="memo" data-tags='["记录/读书笔记/示例"]'><div class="time">2026-11-15 22:00:00</div><div class="content"><p>合成阅读笔记</p></div></div>`;
+  const parsed = parseOfficialFlomoHtml(`<div class="memos">${memo}${memo}</div>`);
+  const records = parsed.records.map((entry, index) => ({ ...entry, localId: index ? "123e4567-e89b-42d3-a456-426614174001" : "123e4567-e89b-42d3-a456-426614174000", identityStatus: "ambiguous" }));
+  const snapshot = createFlomoExportSnapshot({ parsed, records,
+    snapshotId: "123e4567-e89b-42d3-a456-426614174002", capturedAt: "2026-11-16T02:26:21.000Z",
+    download: { invocationId: "123e4567-e89b-42d3-a456-426614174003", kind: "official-export-download-v1", completed: true, startedAt: "2026-11-16T02:25:00.000Z" },
+    source: { kind: "independent-versioned-library-v1", scope: "all-notes", versionBefore: "v1", versionAfter: "v1", countBefore: 2, countAfter: 2, beforeAt: "2026-11-16T02:24:00.000Z", afterAt: "2026-11-16T02:27:00.000Z" },
+    time: { kind: "source-creation-time-shanghai-seconds-v1", verified: true },
+    fidelity: { kind: "independent-longest-body-v1", verified: true, identityBound: true, recordIndex: 0, bodyHash: records[0].bodyHash, bodyLength: records[0].body.length },
+  });
+  const storage = path.join(root, "04_output/_dist/flomo-review/online-full");
+  await mkdir(path.join(storage, "snapshots"), { recursive: true, mode: 0o700 });
+  await chmod(storage, 0o700);
+  await writeFile(path.join(storage, "snapshots/export.json"), JSON.stringify(snapshot), { mode: 0o600 });
+  await writeFile(path.join(storage, "storage-mode.json"), JSON.stringify({ schemaVersion: 1, sourceMode: snapshot.sourceMode, activeSnapshotId: snapshot.snapshotId, activeSnapshotPath: "snapshots/export.json" }), { mode: 0o600 });
+  const options = { root, from: "2026-11-14", to: "2026-11-16", now: new Date("2026-11-16T10:00:00+08:00") };
+  const payload = await collectFlomoReadingRange(options);
+  assert.equal(payload.complete, false);
+  assert.equal(payload.counts.matchedRecords, 2);
+  assert.ok(payload.errors.some((error) => error.reason === "flomo-export-identity-ledger-unverified."));
+  assert.ok(payload.books[0].thoughts.every((thought) => thought.sourceId === null && thought.sourceEvidence.memoId === null && thought.sourceEvidence.url === null));
+  await assert.rejects(storeReadingBatch({ batchId: "export", source: "flomo", book: { title: "示例", bookId: "示例" }, entries: [{ sourceId: payload.books[0].thoughts[0].sourceId, sourceEvidence: payload.books[0].thoughts[0].sourceEvidence, kind: "读书笔记", date: "2026-11-15", userThought: "合成阅读笔记", status: "ready", visibility: "public" }] }, { root }), /reading-source-id-missing/);
+  snapshot.exportEvidence.source.versionAfter = "changed";
+  await writeFile(path.join(storage, "snapshots/export.json"), JSON.stringify(snapshot), { mode: 0o600 });
+  await assert.rejects(collectFlomoReadingRange(options), /flomo-export-coverage-unproven/);
 });

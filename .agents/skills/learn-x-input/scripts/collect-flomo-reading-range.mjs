@@ -1,8 +1,10 @@
-import { lstat, readFile, chmod, mkdir, rename, writeFile } from "node:fs/promises";
+import { lstat, open, readFile, chmod, mkdir, rename, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { parseShanghaiDateRange } from "./collect-weread-range.mjs";
+import { resolveFlomoPrivateDataRoot } from "./lib/flomo-full-snapshot.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 
@@ -24,18 +26,28 @@ export function shanghaiTime(timestamp) {
 export async function readActiveFlomoSnapshot(options = {}) {
   const root = path.resolve(options.root || repoRoot);
   const storageRoot = path.resolve(options.storageRoot || path.join(root, "04_output/_dist/flomo-review/online-full"));
+  await assertNoSymlinkPath(root, storageRoot);
+  await resolveFlomoPrivateDataRoot(root, storageRoot);
   await assertPrivatePath(root, storageRoot, { directoryMode: 0o700 });
-  const state = await readJson(path.join(storageRoot, "storage-mode.json"));
-  if (state?.schemaVersion !== 1 || state?.sourceMode !== "flomo-online-full" ||
-      typeof state.activeSnapshotPath !== "string" || !state.activeSnapshotPath.startsWith("snapshots/")) {
+  const statePath = path.join(storageRoot, "storage-mode.json");
+  await assertPrivatePath(storageRoot, statePath, { fileMode: 0o600 });
+  const state = await readPrivateJson(statePath);
+  if (state?.schemaVersion !== 1 || !["flomo-online-full", "flomo-official-export"].includes(state?.sourceMode) ||
+      typeof state.activeSnapshotPath !== "string" || !/^snapshots\/[A-Za-z0-9_-]+\.json$/.test(state.activeSnapshotPath)) {
     throw new Error("flomo-reading-active-snapshot-invalid");
   }
+  await assertPrivatePath(storageRoot, path.join(storageRoot, "snapshots"), { directoryMode: 0o700 });
   const snapshotPath = path.join(storageRoot, state.activeSnapshotPath);
-  await assertPrivatePath(root, snapshotPath, { fileMode: 0o600 });
-  const snapshot = await readJson(snapshotPath);
+  await assertPrivatePath(storageRoot, snapshotPath, { fileMode: 0o600 });
+  const snapshot = await readPrivateJson(snapshotPath);
   if (snapshot?.sourceMode !== state.sourceMode || snapshot?.snapshotId !== state.activeSnapshotId ||
       !Array.isArray(snapshot.records)) {
     throw new Error("flomo-reading-snapshot-mismatch");
+  }
+  if (snapshot.sourceMode === "flomo-official-export") {
+    // The export validator must independently establish coverage; never reuse scan evidence.
+    const { assertCompleteFlomoExportSnapshot } = await import("./lib/flomo-official-export.mjs");
+    assertCompleteFlomoExportSnapshot(snapshot);
   }
   return { snapshot, storageRoot, snapshotPath, activatedAt: state.activatedAt || null };
 }
@@ -55,30 +67,37 @@ export async function collectFlomoReadingRange(options = {}) {
   const errors = [];
   const matched = [];
   const seenIds = new Set();
+  const isExport = snapshot.sourceMode === "flomo-official-export";
+  let identityUnverified = false;
   for (const record of snapshot.records) {
     const createdAt = Date.parse(record.createdAt);
     const createTimeSeconds = createdAt / 1000;
-    const memoId = typeof record.memoId === "string" ? record.memoId.trim() : "";
+    const memoId = !isExport && typeof record.memoId === "string" ? record.memoId.trim() : "";
+    const localId = isExport && typeof record.localId === "string" ? record.localId.trim() : "";
+    const recordId = isExport ? localId : memoId;
     const tags = Array.isArray(record.tags) ? record.tags : [];
     const body = normalizeBodyText(record.body);
-    if (!memoId || !Number.isFinite(createdAt) || !body) {
-      errors.push({ reason: "flomo-record-invalid: memoId, createdAt or body is incomplete." });
+    if (!recordId || !Number.isFinite(createdAt) || !body) {
+      errors.push({ reason: "flomo-record-invalid: identity, createdAt or body is incomplete." });
       continue;
     }
-    if (seenIds.has(memoId)) {
-      errors.push({ reason: `flomo-record-duplicate: ${memoId}.` });
+    if (seenIds.has(recordId)) {
+      errors.push({ reason: "flomo-record-duplicate-identity." });
       continue;
     }
-    seenIds.add(memoId);
+    seenIds.add(recordId);
     if (createTimeSeconds < range.startEpoch || createTimeSeconds >= range.endEpoch) continue;
     if (!tags.some((tag) => String(tag).toLowerCase().includes(tagFilter.toLowerCase()))) continue;
     const bodyHash = createHash("sha256").update(body, "utf8").digest("hex");
     if (record.bodyHash && record.bodyHash !== bodyHash) {
-      errors.push({ memoId, reason: "flomo-body-hash-mismatch." });
+      errors.push({ reason: "flomo-body-hash-mismatch." });
       continue;
     }
+    // A UUID in an export proves only per-snapshot uniqueness. Until a durable
+    // identity ledger is verified, it is not a stable reading-source ID.
+    if (isExport) identityUnverified = true;
     matched.push({
-      sourceId: `flomo:${memoId}`,
+      sourceId: isExport ? null : `flomo:${memoId}`,
       bookId: null,
       createTime: createTimeSeconds,
       date: shanghaiDate(createTimeSeconds),
@@ -86,8 +105,9 @@ export async function collectFlomoReadingRange(options = {}) {
       tags,
       content: body,
       sourceEvidence: {
-        memoId,
-        url: record.url || null,
+        memoId: isExport ? null : memoId,
+        ...(isExport ? { identityStatus: "unverified", localId } : {}),
+        url: isExport ? null : record.url || null,
         createdAt: record.createdAt,
         timeText: record.timeText,
         bodyHash,
@@ -95,6 +115,7 @@ export async function collectFlomoReadingRange(options = {}) {
       },
     });
   }
+  if (identityUnverified) errors.push({ reason: "flomo-export-identity-ledger-unverified." });
 
   const books = [];
   const byBookKey = new Map();
@@ -162,6 +183,23 @@ async function readJson(filePath) {
   }
 }
 
+async function readPrivateJson(filePath) {
+  let handle;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    const metadata = await handle.stat();
+    if (!metadata.isFile() || (metadata.mode & 0o777) !== 0o600) throw new Error("flomo-reading-path-not-private");
+    return JSON.parse(await handle.readFile("utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") throw new Error(`flomo-reading-snapshot-missing: ${path.basename(filePath)}.`);
+    if (error.code === "ELOOP") throw new Error(`flomo-reading-path-symlink: ${path.basename(filePath)}.`);
+    if (error instanceof SyntaxError) throw new Error(`flomo-reading-json-invalid: ${path.basename(filePath)}.`);
+    throw error;
+  } finally {
+    await handle?.close();
+  }
+}
+
 async function assertPrivatePath(root, target, { directoryMode, fileMode }) {
   await assertWithinRoot(root, target);
   let metadata;
@@ -172,9 +210,20 @@ async function assertPrivatePath(root, target, { directoryMode, fileMode }) {
     throw error;
   }
   if (metadata.isSymbolicLink()) throw new Error(`flomo-reading-path-symlink: ${path.basename(target)}.`);
+  if ((directoryMode && !metadata.isDirectory()) || (fileMode && !metadata.isFile())) throw new Error(`flomo-reading-path-not-private: ${path.basename(target)}.`);
   const expected = metadata.isDirectory() ? directoryMode : fileMode;
   if (expected && (metadata.mode & 0o777) !== expected) {
     throw new Error(`flomo-reading-path-not-private: ${path.basename(target)}.`);
+  }
+}
+
+async function assertNoSymlinkPath(root, target) {
+  await assertWithinRoot(root, target);
+  let current = root;
+  for (const part of ["", ...path.relative(root, target).split(path.sep).filter(Boolean)]) {
+    if (part) current = path.join(current, part);
+    const metadata = await lstat(current);
+    if (metadata.isSymbolicLink()) throw new Error(`flomo-reading-path-symlink: ${path.basename(current)}.`);
   }
 }
 

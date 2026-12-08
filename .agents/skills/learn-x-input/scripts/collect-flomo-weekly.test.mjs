@@ -6,7 +6,14 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { defaultFlomoPrivateDataRoot } from "./lib/flomo-full-snapshot.mjs";
-import { buildEgoFullScanScript, buildEgoScanScript, buildFlomoTaskSpaceName, collectFlomoFullSnapshot, collectFlomoWeekly, classifyFlomoError, formatCliError, parseArgs, parseMemoTime, scanFlomoWithEgo, validateCompleteScan } from "./collect-flomo-weekly.mjs";
+import { buildEgoFullScanScript, buildEgoScanScript, buildFlomoTaskSpaceName, collectFlomoFullSnapshot, collectFlomoWeekly, classifyFlomoError, dedupeWeeklyMemos, formatCliError, parseArgs, parseMemoTime, reconcileFlomoScanRecord, scanFlomoWithEgo, validateCompleteScan } from "./collect-flomo-weekly.mjs";
+
+test("keeps distinct same-second records and rejects conflicting repeated identities", () => {
+  const base = { timeText: "2026-09-28 09:00", bodyText: "same" };
+  const rows = dedupeWeeklyMemos([{ ...base, memoId: "a" }, { ...base, memoId: "b" }, { ...base, memoId: "a" }, base, base]);
+  assert.equal(rows.length, 4);
+  assert.throws(() => dedupeWeeklyMemos([{ ...base, memoId: "a" }, { ...base, memoId: "a", bodyText: "changed" }]), /flomo-scan-record-conflict/);
+});
 
 test("each Flomo invocation gets an automation-scoped TaskSpace name", () => {
   const first = buildFlomoTaskSpaceName("123e4567-e89b-42d3-a456-426614174000", "learn-x-flomo-00-10");
@@ -14,6 +21,39 @@ test("each Flomo invocation gets an automation-scoped TaskSpace name", () => {
   assert.equal(first, "learn-x-flomo-00-10-flomo-123e4567-e89b-42d3-a456-426614174000");
   assert.notEqual(first, second);
   assert.throws(() => buildFlomoTaskSpaceName("invalid", "learn-x-flomo-00-10"), /invocation-id-invalid/);
+});
+
+test("reconciles repeated Flomo records across formatting and lazy-image changes", () => {
+  const imageA = { url: "https://flomo-image.example/a", position: 0 };
+  const imageB = { url: "https://flomo-image.example/b", position: 1 };
+  const previous = {
+    memoId: "memo-1", url: "https://v.flomoapp.com/mine/?memo_id=memo-1", createdAt: "2026-11-23T02:50:00.000Z",
+    bodyText: "first line\nsecond line", bodySourceText: "first line\nsecond line", tags: ["tag"], isPinned: false,
+    images: [imageA], imageCount: 1, truncatedImageCount: 0,
+  };
+  const afterLazyLoad = {
+    ...previous, bodyText: "first line second line", isPinned: true,
+    images: [imageA, imageB], imageCount: 2, truncatedImageCount: 0,
+  };
+
+  const merged = reconcileFlomoScanRecord(previous, afterLazyLoad);
+  assert.ok(merged);
+  assert.equal(merged.bodyText, previous.bodyText);
+  assert.equal(merged.isPinned, true);
+  assert.deepEqual(merged.images, [imageA, imageB]);
+  assert.equal(merged.imageCount, 2);
+  assert.equal(merged.truncatedImageCount, 0);
+  assert.deepEqual(reconcileFlomoScanRecord(merged, { ...previous, images: [imageA], imageCount: 1 }), merged);
+
+  assert.equal(reconcileFlomoScanRecord(previous, { ...afterLazyLoad, bodySourceText: "edited source" }), null);
+  assert.equal(reconcileFlomoScanRecord(previous, {
+    ...previous, images: [{ url: "https://flomo-image.example/replaced", position: 0 }], imageCount: 1,
+  }), null);
+  const generated = buildEgoFullScanScript({ taskName: "learn-x-flomo-test-run", resultPath: "/tmp/flomo-scan-result.json", maxSteps: 1 });
+  assert.match(generated, /const reconcileFlomoScanRecord = function reconcileFlomoScanRecord/);
+  assert.match(generated, /const merged = reconcileFlomoScanRecord\(old, record\)/);
+  assert.match(generated, /await page\.waitForFunction\(\(id\) =>/);
+  assert.doesNotMatch(generated, /detailReady/);
 });
 
 test("full Flomo scan rejects unsafe private artifacts before creating a browser result", async (t) => {
@@ -51,6 +91,7 @@ test("formats long-body mismatch diagnostics without exposing memo IDs or text",
   const error = Object.assign(new Error("ego-detail-body-mismatch"), {
     stage: "cancel-longest-editor",
     taskSpaceId: 101,
+    pageDiagnostics: { click: { hitTestSupported: true, targetHit: false, sheetAdded: true, sheetRemoved: true, clickObserved: true, clickTargetMatches: false, clickAtMs: 12, firstVisibleAtMs: 180001, bodyText: "private memo text", url: "https://private.test/id", html: "<private>" } },
     detailMismatch: {
       expectedLength: 10329,
       editorInnerLength: 10773,
@@ -68,6 +109,7 @@ test("formats long-body mismatch diagnostics without exposing memo IDs or text",
   });
   const output = formatCliError(error);
   const details = JSON.parse(output.slice(output.indexOf("{")).trim());
+  assert.deepEqual(details.pageDiagnostics.click, { hitTestSupported: true, targetHit: false, clickObserved: true, clickTargetMatches: false, sheetAdded: true, sheetRemoved: true, clickAtMs: 12 });
   assert.deepEqual(details.bodyMismatch, {
     expectedLength: 10329,
     editorInnerLength: 10773,
@@ -79,7 +121,7 @@ test("formats long-body mismatch diagnostics without exposing memo IDs or text",
       editorMiddleKinds: { whitespace: 1047, zeroWidth: 0, han: 7956, latinOrDigit: 50, other: 1693 },
     },
   });
-  assert.doesNotMatch(output, /private-memo-id|private memo text|must not print/);
+  assert.doesNotMatch(output, /private-memo-id|private memo text|must not print|private\.test|<private>/);
 });
 
 test("CLI help exits without starting a Flomo collection", async (t) => {
@@ -204,8 +246,8 @@ test("writes only complete target-week Flomo records, deduplicates, filters gene
   const weekly = await readFile(path.join(outputRoot, "flomo.md"), "utf8");
   const mirror = await readFile(mirrorPath, "utf8");
   const status = JSON.parse(await readFile(path.join(outputRoot, "_source-status.json"), "utf8"));
-  assert.equal(result.count, 2);
-  assert.equal(result.duplicateCount, 1);
+  assert.equal(result.count, 3);
+  assert.equal(result.duplicateCount, 0);
   assert.equal(result.excludedGenerated, 1);
   assert.equal(result.mirror.status, "updated");
   assert.equal((weekly.match(/memo-1/g) || []).length, 1);
@@ -214,7 +256,8 @@ test("writes only complete target-week Flomo records, deduplicates, filters gene
   assert.match(weekly, /下界已覆盖：是/);
   assert.match(mirror, /置顶的长期笔记/);
   assert.equal(status.sources.flomo.status, "ready");
-  assert.equal(status.sources.flomo.count, 2);
+  assert.equal(status.sources.flomo.count, 3);
+  assert.match(status.sources.flomo.summary, /扫描开始 2026-10-05T00:00:00.000Z/);
 });
 
 test("holds a legacy weekly scan above five notes per Shanghai hour and preserves the prior file", async (t) => {
@@ -258,6 +301,7 @@ test("records a complete trusted empty scan without reading or replacing a stale
   assert.equal(await readFile(path.join(outputRoot, "flomo.md"), "utf8"), old);
   assert.equal(status.sources.flomo.status, "empty");
   assert.match(status.sources.flomo.summary, /完整扫描.*下界已覆盖：是；0 条/);
+  assert.match(status.sources.flomo.summary, /扫描开始 2026-10-05T00:00:00.000Z/);
   assert.equal(status.sources.flomo.preservedStaleFile, true);
 });
 
@@ -448,7 +492,7 @@ test("keeps a safe Ego CLI stage when the runner exits before writing its result
   }
 });
 
-test("classifies Ego Lite startup blocked by the default agent sandbox", async (t) => {
+test("records generic Ego Lite runner startup failure without attributing its help text to the sandbox", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-flomo-cli-sandbox-startup-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const bin = path.join(root, "bin");
@@ -460,6 +504,26 @@ test("classifies Ego Lite startup blocked by the default agent sandbox", async (
     await assert.rejects(scanFlomoWithEgo({ mode: "full", repoRoot: root }), (error) => {
       assert.equal(error.message, "ego-browser-scan-failed");
       assert.equal(error.stage, "ego-cli-runner-startup-exit-1");
+      assert.equal(error.stderr, undefined);
+      return true;
+    });
+  } finally {
+    process.env.PATH = previousPath;
+  }
+});
+
+test("Full Access advice alone does not identify an Ego Lite runner startup failure", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-flomo-cli-full-access-advice-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(path.join(bin, "ego-browser"), "#!/bin/sh\nprintf '%s\\n' 'Agent note: if ego-browser runs in the default agent sandbox, retry with Full Access. Otherwise launch ego lite manually.' >&2\nexit 4\n", { mode: 0o700 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${previousPath || ""}`;
+  try {
+    await assert.rejects(scanFlomoWithEgo({ mode: "full", repoRoot: root }), (error) => {
+      assert.equal(error.message, "ego-browser-scan-failed");
+      assert.equal(error.stage, "ego-cli-exit-4");
       assert.equal(error.stderr, undefined);
       return true;
     });

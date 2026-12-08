@@ -177,6 +177,20 @@ test("Flomo 诗歌 300 字边界、近 6 个月全量与更早低信号过滤、
   assert.ok(excluded.some((item) => item.reason === "older-low-signal" && item.created.startsWith("2026-02-01")));
 });
 
+test("Flomo 同文件内相同时间和正文的多条记录保留，跨文件副本不增加条数", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-periodic-twins-")); t.after(() => rm(root, { recursive: true, force: true }));
+  const memo = "## 2026-08-03 10:00:00\n\n同一秒的完整笔记。";
+  await prepare(root, { files: {
+    "04_output/monthly/2026-08.md": body("Target"),
+    "03_input/monthly/2026-8/flomo.md": [memo, memo].join("\n\n"),
+    "03_input/weekly/2026-W31/flomo.md": [memo, memo].join("\n\n")
+  } });
+  const result = await buildInsightContext({ repoRoot: root, taskId: "munger-soul", target: "2026-08", range: "1y", includeTypes: "flomo", now: NOW });
+  const included = result.manifest.internal.flomo.filter((item) => item.decision === "included");
+  assert.equal(included.length, 2);
+  assert.equal(result.manifest.internal.flomo.filter((item) => item.reason?.startsWith("duplicate-of:")).length, 2);
+});
+
 test("includeTypes：默认四类、锁定目标输出、非法与重复值失败、禁用留痕", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "learn-x-periodic-types-")); t.after(() => rm(root, { recursive: true, force: true }));
   await prepare(root, { files: { "04_output/monthly/2026-08.md": body("Target"), "03_input/weekly/2026-W31/flomo.md": "## 2026-08-01 09:30\n\n一条普通记录" } });

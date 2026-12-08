@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileExists, updateWeeklySourceStatus } from "./lib/source-status.mjs";
 import { learnXGeneratedReason } from "./lib/flomo-filter.mjs";
-import { assertFlomoPathWithinRoot, assertPrivateFlomoStorageTree, ensurePrivateFlomoDirectory, MAX_ACCEPTED_MISSING_RECORDS, resolveFlomoPathAllowed, resolveFlomoPrivateDataRoot, writeStagedOnlineFlomoSnapshot } from "./lib/flomo-full-snapshot.mjs";
+import { assertCompleteFlomoSnapshotCoverage, assertFlomoPathWithinRoot, assertPrivateFlomoStorageTree, ensurePrivateFlomoDirectory, MAX_ACCEPTED_MISSING_RECORDS, resolveFlomoPathAllowed, resolveFlomoPrivateDataRoot, writeStagedOnlineFlomoSnapshot } from "./lib/flomo-full-snapshot.mjs";
 import { isoWeekRangeShanghai, normalizeWeek, defaultWeeklyReviewWeek } from "./collect-weread-weekly.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -13,6 +13,59 @@ const repoRoot = path.resolve(__dirname, "../../../..");
 const TIMEZONE = "Asia/Shanghai";
 const MAX_SCAN_STEPS = 1000;
 const MAX_MEMOS = 20_000;
+
+export function reconcileFlomoScanRecord(previous, incoming) {
+  if (!previous || !incoming) return null;
+  const canonicalText = (value) => String(value || "").normalize("NFC").replace(/\s+/gu, "");
+  const sameArray = (left, right) => JSON.stringify(Array.isArray(left) ? left : []) === JSON.stringify(Array.isArray(right) ? right : []);
+  if (previous.createdAt !== incoming.createdAt || previous.url !== incoming.url ||
+      previous.bodySourceText !== incoming.bodySourceText || canonicalText(previous.bodyText) !== canonicalText(incoming.bodyText) ||
+      !sameArray(previous.tags, incoming.tags)) return null;
+
+  const imageMap = (record) => {
+    const entries = Array.isArray(record.images) ? record.images : [];
+    const result = new Map();
+    for (const image of entries) {
+      if (!image || typeof image.url !== "string" || !image.url || !Number.isInteger(image.position) || image.position < 0) return null;
+      if (result.has(image.url) && result.get(image.url) !== image.position) return null;
+      result.set(image.url, image.position);
+    }
+    return result;
+  };
+  const previousImages = imageMap(previous);
+  const incomingImages = imageMap(incoming);
+  if (!previousImages || !incomingImages) return null;
+  for (const [url, position] of previousImages) {
+    if (incomingImages.has(url) && incomingImages.get(url) !== position) return null;
+  }
+  const previousCoversIncoming = [...incomingImages.keys()].every((url) => previousImages.has(url));
+  const incomingCoversPrevious = [...previousImages.keys()].every((url) => incomingImages.has(url));
+  if (!previousCoversIncoming && !incomingCoversPrevious) return null;
+
+  const previousImageCount = Number.isInteger(previous.imageCount) && previous.imageCount >= 0 ? previous.imageCount : previousImages.size;
+  const incomingImageCount = Number.isInteger(incoming.imageCount) && incoming.imageCount >= 0 ? incoming.imageCount : incomingImages.size;
+  if (incomingCoversPrevious && !previousCoversIncoming && incomingImageCount < previousImageCount) return null;
+  if (previousCoversIncoming && !incomingCoversPrevious && previousImageCount < incomingImageCount) return null;
+
+  const mergedImages = new Map(previousImages);
+  for (const [url, position] of incomingImages) mergedImages.set(url, position);
+  const images = [...mergedImages]
+    .sort((left, right) => left[1] - right[1] || left[0].localeCompare(right[0]))
+    .slice(0, 6)
+    .map(([url], position) => ({ url, position }));
+  const imageCount = Math.max(previousImageCount, incomingImageCount, mergedImages.size);
+  const result = { ...previous, isPinned: Boolean(previous.isPinned || incoming.isPinned) };
+  if (imageCount > 0) {
+    result.images = images;
+    result.imageCount = imageCount;
+    result.truncatedImageCount = Math.max(0, imageCount - images.length);
+  } else {
+    delete result.images;
+    delete result.imageCount;
+    delete result.truncatedImageCount;
+  }
+  return result;
+}
 
 export async function collectFlomoWeekly(options = {}) {
   const week = normalizeWeek(options.week || defaultWeeklyReviewWeek());
@@ -23,10 +76,11 @@ export async function collectFlomoWeekly(options = {}) {
     const storageRoot = await resolveFlomoPrivateDataRoot(repoRoot, options.storageRoot);
     const scan = await (options.scan || scanFlomoWithEgo)({ week, range: isoWeekRangeShanghai(week), storageRoot });
     const validated = validateCompleteScan(scan, week);
-    const generatedExcluded = validated.memos.filter((memo) => isLearnXGenerated(memo.bodyText)).length;
-    const filtered = validated.memos.filter((memo) => !isLearnXGenerated(memo.bodyText));
+    const uniqueMemos = dedupeWeeklyMemos(validated.memos);
+    const generatedExcluded = uniqueMemos.filter((memo) => isLearnXGenerated(memo.bodyText)).length;
+    const filtered = uniqueMemos.filter((memo) => !isLearnXGenerated(memo.bodyText));
     assertFlomoTimestampDensity(filtered);
-    const included = dedupeWeeklyMemos(filtered);
+    const included = filtered;
     const content = renderFlomoWeekly({ week, scan: validated, memos: included });
     await mkdir(outputRoot, { recursive: true });
     if (included.length) {
@@ -34,7 +88,7 @@ export async function collectFlomoWeekly(options = {}) {
       await atomicWrite(notesPath, content);
     }
 
-    const summary = `完整扫描 ${validated.range.start} 至 ${validated.range.endExclusive} 完成；下界已覆盖：是；${included.length} 条${included.length ? "" : "，确认无匹配"}（分页 ${validated.pageCount} 页）`;
+    const summary = `完整扫描 ${validated.range.start} 至 ${validated.range.endExclusive} 完成；扫描开始 ${validated.scanStartedAt}；下界已覆盖：是；${included.length} 条${included.length ? "" : "，确认无匹配"}（分页 ${validated.pageCount} 页）`;
     await updateWeeklySourceStatus({
       weekRoot: outputRoot,
       week,
@@ -58,7 +112,7 @@ export async function collectFlomoWeekly(options = {}) {
       count: included.length,
       scanned: validated.scanned,
       excludedGenerated: generatedExcluded,
-      duplicateCount: filtered.length - included.length,
+      duplicateCount: validated.memos.length - uniqueMemos.length,
       pageCount: validated.pageCount,
       lowerBoundCovered: true,
       summary,
@@ -169,14 +223,22 @@ export function isLearnXGenerated(text) {
 }
 
 export function dedupeWeeklyMemos(memos) {
-  const unique = new Map();
+  const unique = new Map(), result = [];
   for (const memo of memos) {
     const bodyText = normalizeMemoText(memo.bodyText);
-    const key = `${memo.timeMs ?? parseMemoTime(memo.timeText)}\u0000${bodyText}`;
-    const previous = unique.get(key);
-    if (!previous || String(memo.memoId).localeCompare(String(previous.memoId)) < 0) unique.set(key, { ...memo, bodyText });
+    const timeMs = memo.timeMs ?? parseMemoTime(memo.timeText);
+    if (!Number.isFinite(timeMs)) throw new Error("flomo-week-memo-time-invalid");
+    const key = typeof memo.memoId === "string" && memo.memoId.trim() ? `native:${memo.memoId}` :
+      typeof memo.localId === "string" && memo.localId.trim() ? `local:${memo.localId}` : null;
+    const previous = key && unique.get(key);
+    if (previous && (previous.timeMs !== timeMs || previous.bodyText !== bodyText)) throw new Error("flomo-scan-record-conflict");
+    if (!previous) {
+      const record = { ...memo, timeMs, bodyText };
+      result.push(record);
+      if (key) unique.set(key, record);
+    }
   }
-  return [...unique.values()].sort((a, b) => a.timeMs - b.timeMs || String(a.memoId).localeCompare(String(b.memoId)));
+  return result.sort((a, b) => a.timeMs - b.timeMs || String(a.memoId || a.localId || "").localeCompare(String(b.memoId || b.localId || "")));
 }
 
 export function renderFlomoWeekly({ week, scan, memos }) {
@@ -229,10 +291,11 @@ function selectSnapshotWeekMemos(snapshot, targetWeek) {
   const observed = (snapshot?.records || [])
     .filter((record) => !record.isPinned && Date.parse(record.createdAt) >= startMs && Date.parse(record.createdAt) < endMs)
     .map((record) => ({ ...record, timeMs: Date.parse(record.createdAt), bodyText: normalizeMemoText(record.bodyText ?? record.body) }));
-  const generatedExcluded = observed.filter((memo) => isLearnXGenerated(memo.bodyText)).length;
-  const filtered = observed.filter((memo) => !isLearnXGenerated(memo.bodyText));
+  const uniqueObserved = dedupeWeeklyMemos(observed);
+  const generatedExcluded = uniqueObserved.filter((memo) => isLearnXGenerated(memo.bodyText)).length;
+  const filtered = uniqueObserved.filter((memo) => !isLearnXGenerated(memo.bodyText));
   assertFlomoTimestampDensity(filtered);
-  return { range, generatedExcluded, filtered, included: dedupeWeeklyMemos(filtered) };
+  return { range, generatedExcluded, filtered, included: filtered };
 }
 
 export async function preflightFlomoSnapshotWeekPublication(snapshot, { week, repoRoot: root = repoRoot, outputRoot } = {}) {
@@ -247,6 +310,7 @@ export async function preflightFlomoSnapshotWeekPublication(snapshot, { week, re
 
 export async function publishFlomoSnapshotWeek(snapshot, { week, repoRoot: root = repoRoot, outputRoot, mirrorPath, deferStatusUpdate = false } = {}) {
   const targetWeek = normalizeWeek(week);
+  assertCompleteFlomoSnapshotCoverage(snapshot);
   if (!snapshot || snapshot.sourceMode !== "flomo-online-full" || !Array.isArray(snapshot.records) ||
       !Number.isFinite(Date.parse(snapshot.scanStartedAt)) || !Number.isFinite(Date.parse(snapshot.scanFinishedAt)) ||
       !Number.isInteger(snapshot.totalCount) || snapshot.totalCount !== snapshot.records.length || !snapshot.coverage) {
@@ -256,16 +320,16 @@ export async function publishFlomoSnapshotWeek(snapshot, { week, repoRoot: root 
   const omittedCount = coverage.omittedCount;
   const expectedCount = coverage.expectedCount;
   const termination = snapshot.termination;
-  const coverageValid = Number.isInteger(expectedCount) && expectedCount >= snapshot.totalCount &&
+  const coverageValid = Number.isInteger(expectedCount) && expectedCount === snapshot.totalCount &&
     Number.isInteger(coverage.observedCount) && coverage.observedCount === snapshot.totalCount &&
-    Number.isInteger(omittedCount) && omittedCount >= 0 && omittedCount <= MAX_ACCEPTED_MISSING_RECORDS &&
+    Number.isInteger(omittedCount) && omittedCount === 0 &&
     expectedCount - snapshot.totalCount === omittedCount &&
-    coverage.status === (omittedCount === 0 ? "complete" : "accepted-with-gaps") &&
+    coverage.status === "complete" &&
     termination?.expectedCount === expectedCount && termination?.observedUniqueIds === snapshot.totalCount &&
     termination?.missingCount === omittedCount && termination?.enumerationComplete === true &&
     termination?.stableScrollPasses >= 2 && termination?.atBottom === true &&
     termination?.hasMore === false && termination?.loading === false &&
-    termination?.reason === (omittedCount === 0 ? "library-count-and-stable-ids" : "stable-bottom-with-accepted-count-gap");
+    termination?.reason === "library-count-and-stable-ids";
   if (!coverageValid) throw new Error("flomo-week-snapshot-coverage-invalid");
   const { range, generatedExcluded, filtered, included } = selectSnapshotWeekMemos(snapshot, targetWeek);
   const weekRoot = outputRoot || path.join(root, "03_input/weekly", targetWeek);
@@ -273,7 +337,7 @@ export async function publishFlomoSnapshotWeek(snapshot, { week, repoRoot: root 
   const gapSummary = omittedCount
     ? `；全库计数 ${snapshot.totalCount}/${expectedCount}，未枚举 ${omittedCount} 条（容差内，最多 ${MAX_ACCEPTED_MISSING_RECORDS} 条）`
     : `；全库计数 ${snapshot.totalCount}/${expectedCount}，未枚举 0 条`;
-  const summary = `完整扫描 ${formatShanghaiDateTime(range.startEpoch)} 至 ${formatShanghaiDateTime(range.endEpoch)} 完成；下界已覆盖：是；${included.length} 条${included.length ? "" : omittedCount ? "（可见结果为 0，缺口可能影响本周覆盖）" : "，确认无匹配"}${gapSummary}（分页 ${snapshot.pageCount} 页）`;
+  const summary = `完整扫描 ${formatShanghaiDateTime(range.startEpoch)} 至 ${formatShanghaiDateTime(range.endEpoch)} 完成；扫描开始 ${snapshot.scanStartedAt}；下界已覆盖：是；${included.length} 条${included.length ? "" : omittedCount ? "（可见结果为 0，缺口可能影响本周覆盖）" : "，确认无匹配"}${gapSummary}（分页 ${snapshot.pageCount} 页）`;
 
   await mkdir(weekRoot, { recursive: true });
   const scan = { range: { start: formatShanghaiDateTime(range.startEpoch), endExclusive: formatShanghaiDateTime(range.endEpoch) },
@@ -452,6 +516,16 @@ export function formatCliError(error) {
     for (const field of ["libraryCount", "memoCardCount"]) {
       if (source[field] === null || Number.isInteger(source[field]) && source[field] >= 0 && source[field] <= MAX_MEMOS) page[field] = source[field];
     }
+    if (source.click && typeof source.click === "object") {
+      const click = {};
+      for (const field of ["hitTestSupported", "targetHit", "scrollChanged", "observerInstalled", "clickObserved", "clickTargetMatches", "clickTrusted", "sheetAdded", "sheetRemoved", "sheetVisibleObserved", "sheetHiddenAfterVisible", "sheetVisibilityMutationObserved"]) {
+        if (typeof source.click[field] === "boolean") click[field] = source.click[field];
+      }
+      for (const field of ["scrollAtMs", "hitAtMs", "clickAtMs", "firstVisibleAtMs", "firstHiddenAfterVisibleAtMs", "firstVisibilityMutationAtMs"]) {
+        if (Number.isSafeInteger(source.click[field]) && source.click[field] >= 0 && source.click[field] <= 180000) click[field] = source.click[field];
+      }
+      if (Object.keys(click).length) page.click = click;
+    }
     if (source.detail && typeof source.detail === "object") {
       const detail = {};
       for (const field of ["sheetVisible", "routeMatches", "bodyPresent", "editorPresent", "targetListLinkVisible"]) {
@@ -517,7 +591,7 @@ export function classifyFlomoError(error) {
   if (/flomo-storage-(?:directory|file|symlink)-not-private|flomo-full-snapshot-storage-directory-not-private|review-private-directory-insecure|review-output-path-not-private/.test(value)) return "local-storage-permissions-invalid";
   if (/flomo-timestamp-density-review-required/.test(value)) return "timestamp-density-review-required";
   if (/ego.*(?:bootstrap|login|permission|control)|user.control|unauthori[sz]ed|forbidden/.test(value)) return "ego-login-or-control-required";
-  if (/task-exit-unconfirmed|taskspace-(?:binding-mismatch|resume-name-required)|cleanup-unconfirmed|detail-(?:body-mismatch|link-unresolved|editor-(?:unavailable|target-unavailable|cancel-unavailable)|verification-(?:missing|invalid))|library-count-(?:mismatch|gap-exceeds-tolerance|changed|unavailable)|memo-id-missing|body-incomplete|pagination-incomplete|pagination-control-missing|scan-record-conflict|scan-conflict/.test(value)) return "scan-integrity-check-failed";
+  if (/task-exit-unconfirmed|taskspace-(?:binding-mismatch|resume-name-required)|cleanup-unconfirmed|full-scan-coverage-incomplete|detail-(?:body-mismatch|link-unresolved|editor-(?:unavailable|target-unavailable|cancel-unavailable)|verification-(?:missing|invalid))|library-count-(?:mismatch|gap-exceeds-tolerance|changed|unavailable)|memo-id-missing|body-incomplete|pagination-incomplete|pagination-control-missing|scan-record-conflict|scan-conflict/.test(value)) return "scan-integrity-check-failed";
   if (/capacity/.test(value)) return "scan-capacity-exceeded";
   if (/rate.?limit|throttl|too many requests|http.?429/.test(value)) return "service-rate-limit";
   if (/timeout|timed out|etimedout|sigterm/.test(value)) return "network-timeout";
@@ -533,7 +607,7 @@ function classifyEgoExecutionStage(error, processOutput, currentStage) {
     ? `-exit-${error.code}`
     : typeof error?.code === "string" && /^[A-Z0-9_]{1,24}$/.test(error.code)
       ? `-${error.code.toLowerCase().replace(/_/g, "-")}` : "";
-  if (/failed to start ego lite|default agent sandbox.{0,80}full access|retry with full access/.test(value)) return `ego-cli-runner-startup${codeSuffix}`;
+  if (/failed to start ego lite/.test(value)) return `ego-cli-runner-startup${codeSuffix}`;
   if (/failed to connect to ego_cli bootstrap|cannot connect to the ego_cli bootstrap/.test(value)) return "ego-cli-bootstrap";
   if (error?.code === "ENOENT" && error?.path === "ego-browser") return "ego-cli-not-found";
   if (error?.killed || error?.code === "ETIMEDOUT") return "ego-cli-timeout";
@@ -896,6 +970,7 @@ const verifyDetail = true;
 const maxSteps = ${Number.isSafeInteger(maxSteps) ? maxSteps : MAX_SCAN_STEPS};
 const maxAcceptedMissingRecords = ${MAX_ACCEPTED_MISSING_RECORDS};
 const seen = new Map();
+const reconcileFlomoScanRecord = ${reconcileFlomoScanRecord.toString()};
 let retryAfterMs = null;
 let stage = 'taskspace-acquire';
 let initialCount = null;
@@ -905,6 +980,7 @@ let observedCards = 0;
 let complete = false;
 let detailTargetId = null;
 let detailMismatch = null;
+let detailClickDiagnostics = null;
 let idleCountMismatchPasses = 0;
 let stableScrollPasses = 0;
 let previousStableIds = null;
@@ -1054,6 +1130,7 @@ const state = async () => {
   }
     return page.evaluate((key) => {
       ${extractFlomoTextHelper}
+      const reconcileFlomoScanRecord = ${reconcileFlomoScanRecord.toString()};
       const normalize = (value) => String(value || '').replaceAll(String.fromCharCode(13), '').split(String.fromCharCode(10)).map((line) => line.trimEnd()).join(String.fromCharCode(10)).trim();
     const loadingNodes = () => [...document.querySelectorAll('.loading,[class*=loading],[class*=Loading],[aria-busy="true"]')]
       .filter((item) => item.offsetParent !== null && (["loading", "加载中", "正在加载"].includes((item.innerText || '').trim()) || item.getAttribute('aria-busy') === 'true'));
@@ -1151,13 +1228,11 @@ const state = async () => {
         newRecords.push(record);
       } else {
         const old = store.get(link.id);
-        if (old.createdAt !== record.createdAt || old.bodyText !== record.bodyText || old.bodySourceText !== record.bodySourceText ||
-            JSON.stringify(old.tags || []) !== JSON.stringify(record.tags) || old.url !== record.url ||
-            JSON.stringify(old.images || []) !== JSON.stringify(record.images || [])) {
-          conflicts.push(link.id);
-        } else if (record.isPinned && !old.isPinned) {
-          old.isPinned = true;
-          pinnedUpdates.push(link.id);
+        const merged = reconcileFlomoScanRecord(old, record);
+        if (!merged) conflicts.push(link.id);
+        else {
+          if (record.isPinned && !old.isPinned) pinnedUpdates.push(link.id);
+          store.set(link.id, merged);
         }
       }
     }
@@ -1327,9 +1402,9 @@ try {
     for (const record of current.records) {
       if (seen.has(record.memoId)) {
         const old = seen.get(record.memoId);
-        if (old.createdAt !== record.createdAt || old.bodyText !== record.bodyText || old.bodySourceText !== record.bodySourceText || old.url !== record.url ||
-            JSON.stringify(old.images || []) !== JSON.stringify(record.images || [])) throw new Error('scan-record-conflict');
-        old.isPinned ||= record.isPinned;
+        const merged = reconcileFlomoScanRecord(old, record);
+        if (!merged) throw new Error('scan-record-conflict');
+        seen.set(record.memoId, merged);
       } else seen.set(record.memoId, record);
     }
     for (const id of current.pinnedUpdates) if (seen.has(id)) seen.get(id).isPinned = true;
@@ -1430,8 +1505,9 @@ try {
     for (const record of after.records) {
       if (seen.has(record.memoId)) {
         const old = seen.get(record.memoId);
-        if (old.createdAt !== record.createdAt || old.bodyText !== record.bodyText || old.bodySourceText !== record.bodySourceText || old.url !== record.url) throw new Error('scan-record-conflict');
-        old.isPinned ||= record.isPinned;
+        const merged = reconcileFlomoScanRecord(old, record);
+        if (!merged) throw new Error('scan-record-conflict');
+        seen.set(record.memoId, merged);
       } else seen.set(record.memoId, record);
     }
     for (const id of after.pinnedUpdates) if (seen.has(id)) seen.get(id).isPinned = true;
@@ -1485,23 +1561,83 @@ try {
         try { return new URL(link.href).searchParams.get('memo_id') === id; } catch { return false; }
       });
       const link = links[0];
+      const started = window.performance.now();
+      window.__learnXFlomoProbeTarget = link;
+      window.__learnXFlomoProbeStarted = started;
+      const list = document.querySelector('.memos');
+      const scrollBefore = list?.scrollTop;
       const existingSheet = document.querySelector('.memo-detail-sheet');
       const existingRect = existingSheet?.getBoundingClientRect();
       const existingSheetVisible = Boolean(existingRect && existingRect.width > 0 && existingRect.height > 0 && window.getComputedStyle(existingSheet).display !== 'none');
       // Flomo keeps the memo list in its own scroll container; Ego's click auto-scroll did not move it.
       link?.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const scrollAtMs = Math.max(0, Math.round(window.performance.now() - started));
+      const scrollChanged = Boolean(list && list.scrollTop !== scrollBefore);
       const rect = link?.getBoundingClientRect();
+      const hit = rect && typeof document.elementFromPoint === 'function'
+        ? document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) : null;
       return {
         count: links.length,
         existingSheetVisible,
         href: link?.getAttribute('href') || null,
         visible: Boolean(rect && rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight),
+        hitTestSupported: typeof document.elementFromPoint === 'function',
+        targetHit: Boolean(link && hit && (hit === link || link.contains(hit))),
+        scrollChanged,
+        scrollAtMs,
+        hitAtMs: Math.max(0, Math.round(window.performance.now() - started)),
       };
     }, longest.memoId);
+    if (detailTarget) detailClickDiagnostics = { hitTestSupported: detailTarget.hitTestSupported, targetHit: detailTarget.targetHit,
+      scrollChanged: detailTarget.scrollChanged, scrollAtMs: detailTarget.scrollAtMs, hitAtMs: detailTarget.hitAtMs };
     if (!detailTarget?.count) throw new Error('detail-link-unresolved');
     if (detailTarget.existingSheetVisible || !detailTarget.href || !detailTarget.visible) throw new Error('detail-link-unresolved');
     await page.evaluate(() => {
       ${extractFlomoTextHelper}
+      try {
+        const doc = document;
+        const win = window;
+        const lifecycle = { observerInstalled: true, clickObserved: false, sheetAdded: false, sheetRemoved: false,
+          sheetVisibleObserved: false, sheetHiddenAfterVisible: false, sheetVisibilityMutationObserved: false };
+        const elapsed = () => Math.max(0, Math.min(180000, Math.round(win.performance.now() - win.__learnXFlomoProbeStarted)));
+        const sample = () => {
+          const sheet = doc.querySelector('.memo-detail-sheet');
+          const rect = sheet?.getBoundingClientRect();
+          const style = sheet && win.getComputedStyle(sheet);
+          const visible = Boolean(rect && rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden');
+          if (visible && !lifecycle.sheetVisibleObserved) { lifecycle.sheetVisibleObserved = true; lifecycle.firstVisibleAtMs = elapsed(); }
+          if (!visible && lifecycle.sheetVisibleObserved && !lifecycle.sheetHiddenAfterVisible) { lifecycle.sheetHiddenAfterVisible = true; lifecycle.firstHiddenAfterVisibleAtMs = elapsed(); }
+        };
+        const clickListener = (event) => {
+          if (lifecycle.clickObserved) return;
+          const target = win.__learnXFlomoProbeTarget;
+          lifecycle.clickObserved = true;
+          lifecycle.clickTargetMatches = Boolean(target && (event.target === target || target.contains(event.target)));
+          lifecycle.clickTrusted = event.isTrusted === true;
+          lifecycle.clickAtMs = elapsed();
+        };
+        const hasSheet = (node) => node.nodeType === 1 && (node.matches('.memo-detail-sheet') || Boolean(node.querySelector('.memo-detail-sheet')));
+        const update = (records) => {
+          for (const record of records) {
+            if ([...record.addedNodes].some(hasSheet)) lifecycle.sheetAdded = true;
+            if ([...record.removedNodes].some(hasSheet)) lifecycle.sheetRemoved = true;
+            const sheet = doc.querySelector('.memo-detail-sheet');
+            if (record.type === 'attributes' && sheet && (record.target === sheet || record.target.contains(sheet)) && !lifecycle.sheetVisibilityMutationObserved) {
+              lifecycle.sheetVisibilityMutationObserved = true;
+              lifecycle.firstVisibilityMutationAtMs = elapsed();
+            }
+          }
+          sample();
+        };
+        const observer = new win.MutationObserver((records) => { try { update(records); } catch {} });
+        observer.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'] });
+        doc.addEventListener('click', clickListener, true);
+        sample();
+        let timer;
+        lifecycle.finish = () => { try { update(observer.takeRecords()); } catch {} observer.disconnect(); doc.removeEventListener('click', clickListener, true); win.clearTimeout(timer); delete win.__learnXFlomoProbeTarget; };
+        win.__learnXFlomoDetailLifecycle = lifecycle;
+        timer = win.setTimeout(() => lifecycle.finish(), 130000);
+      } catch {}
       const normalize = (value) => String(value || '')
         .replaceAll(String.fromCharCode(13), '')
         .split(String.fromCharCode(10))
@@ -1532,10 +1668,26 @@ try {
     const detailLinkSelector = '.memos div.memo a.time[href=' + JSON.stringify(detailTarget.href) + '] >> nth=0';
     await page.click(detailLinkSelector, { label: 'open longest original link' });
     stage = 'wait-longest-note';
-    let detailReady = false;
-    for (let attempt = 0; attempt < 60 && !detailReady; attempt += 1) {
+    try {
+      await page.waitForFunction((id) => {
+        const sheet = document.querySelector('.memo-detail-sheet');
+        const rect = sheet?.getBoundingClientRect();
+        const visible = Boolean(rect && rect.width > 0 && rect.height > 0 && window.getComputedStyle(sheet).display !== 'none');
+        const routeId = new URL(location.href).searchParams.get('memo_id');
+        const roots = [...(sheet?.querySelectorAll('div.normal:not(.memo-card)') || [])];
+        if (!visible || (routeId && routeId !== id) || roots.length !== 1) return false;
+        const links = [...roots[0].querySelectorAll('a.time[href*="memo_id="]')]
+          .filter((link) => link.closest('.normal') === roots[0] && !link.closest('.memo-card'));
+        const lifecycle = window.__learnXFlomoDetailLifecycle;
+        const clickBoundPanel = !routeId && links.length === 0 && lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+        return Boolean((routeId === id || links.length > 0 || clickBoundPanel) && links.every((link) => {
+          try { return new URL(link.href).searchParams.get('memo_id') === id; } catch { return false; }
+        }));
+      }, longest.memoId, { timeout: 120000 });
+    } catch (error) {
+      if (!/timeout|timed out/i.test(String(error?.message || error))) throw error;
       try {
-        detailReady = await page.evaluate(({ id, expectedBodySource }) => {
+        await page.evaluate(({ id, expectedVisibleBody }) => {
       const sheet = document.querySelector('.memo-detail-sheet');
       const rect = sheet?.getBoundingClientRect();
       const visible = Boolean(rect && rect.width > 0 && rect.height > 0 && window.getComputedStyle(sheet).display !== 'none');
@@ -1573,12 +1725,10 @@ try {
         cardFound: Boolean(card),
         cardBodyPresent: Boolean((card?.innerText || '').trim()),
       };
-      return !routeConflicts && primaryRoots.length === 1;
-        }, { id: longest.memoId, expectedBodySource, expectedVisibleBody });
+        }, { id: longest.memoId, expectedVisibleBody });
       } catch {}
-      if (!detailReady) await page.waitForTimeout(1000);
+      throw new Error('detail-link-unresolved');
     }
-    if (!detailReady) throw new Error('detail-link-unresolved');
     stage = 'open-longest-editor';
     // The list renderer and detail card can truncate the same tail; compare against Flomo's full editor.
     const editorState = ({ id, expectedBodySource, expectedVisibleBody }) => page.evaluate(({ memoId, expectedBodySource, expectedVisibleBody }) => {
@@ -1590,6 +1740,9 @@ try {
       const routeConflicts = sheet && new URL(location.href).searchParams.has('memo_id') && !routeMatches;
       const bodySource = (body) => window.__learnXFlomoExtractDetailBody(body);
       const primaryRoots = [...(sheet?.querySelectorAll('div.normal:not(.memo-card)') || [])];
+      const primaryConflict = primaryRoots.some((root) => [...root.querySelectorAll('a.time[href*="memo_id="]')]
+        .filter((link) => link.closest('.normal') === root && !link.closest('.memo-card'))
+        .some((link) => { try { return new URL(link.href).searchParams.get('memo_id') !== memoId; } catch { return true; } }));
       const roots = [...new Set(originalLinks.map((link) => link.closest('.normal') || link.closest('div.memo')).filter(Boolean))];
       const matchingRoots = roots.filter((root) => {
         const bodies = [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')];
@@ -1600,7 +1753,11 @@ try {
       const card = primaryRoots.length === 1 ? primaryRoots[0]
         : matchingRoots.length === 1 ? matchingRoots[0]
           : (!matchingRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      if (routeConflicts || (!primaryRoots.length && !originalLinks.length && !routeMatches) || !card) return { found: false, editorReady: false, editorText: null, point: null, cancelAvailable: false };
+      const cardMatches = card && originalLinks.some((link) => (link.closest('.normal') || link.closest('div.memo')) === card && !link.closest('.memo-card'));
+      const lifecycle = window.__learnXFlomoDetailLifecycle;
+      const clickBoundPanel = !routeMatches && originalLinks.length === 0 && primaryRoots.length === 1 &&
+        lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+      if (routeConflicts || primaryConflict || (!routeMatches && !cardMatches && !clickBoundPanel) || !card) return { found: false, editorReady: false, editorText: null, point: null, cancelAvailable: false };
       const editor = card.querySelector('div.tiptap.ProseMirror');
       const body = card.querySelector('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content');
       const target = [...(body?.querySelectorAll('p, li, blockquote') || [])].find((item) => (item.innerText || item.textContent || '').trim()) || body || card.querySelector('.mainContent') || card;
@@ -1624,6 +1781,9 @@ try {
       const routeConflicts = sheet && new URL(location.href).searchParams.has('memo_id') && !routeMatches;
       const bodySource = (body) => window.__learnXFlomoExtractDetailBody(body);
       const primaryRoots = [...(sheet?.querySelectorAll('div.normal:not(.memo-card)') || [])];
+      const primaryConflict = primaryRoots.some((root) => [...root.querySelectorAll('a.time[href*="memo_id="]')]
+        .filter((link) => link.closest('.normal') === root && !link.closest('.memo-card'))
+        .some((link) => { try { return new URL(link.href).searchParams.get('memo_id') !== id; } catch { return true; } }));
       const roots = [...new Set(originalLinks.map((link) => link.closest('.normal') || link.closest('div.memo')).filter(Boolean))];
       const matchingRoots = roots.filter((root) => {
         const bodies = [...root.querySelectorAll('.display .richText, .display .content.copy-allowed, .display .content, .richText, .content.copy-allowed, .content')];
@@ -1634,7 +1794,11 @@ try {
       const card = primaryRoots.length === 1 ? primaryRoots[0]
         : matchingRoots.length === 1 ? matchingRoots[0]
           : (!matchingRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      return Boolean(!routeConflicts && (primaryRoots.length === 1 || originalLinks.length || routeMatches) && card?.querySelector('div.tiptap.ProseMirror'));
+      const cardMatches = card && originalLinks.some((link) => (link.closest('.normal') || link.closest('div.memo')) === card && !link.closest('.memo-card'));
+      const lifecycle = window.__learnXFlomoDetailLifecycle;
+      const clickBoundPanel = !routeMatches && originalLinks.length === 0 && primaryRoots.length === 1 &&
+        lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+      return Boolean(!routeConflicts && !primaryConflict && (routeMatches || cardMatches || clickBoundPanel) && card?.querySelector('div.tiptap.ProseMirror'));
     }, { id: longest.memoId, expectedBodySource, expectedVisibleBody }, { timeout: 5000 });
     let detail = await editorState({ id: longest.memoId, expectedBodySource, expectedVisibleBody });
     if (!detail.found) throw new Error('detail-link-unresolved');
@@ -1693,9 +1857,17 @@ try {
       const card = primaryRoots.length === 1 ? primaryRoots[0]
         : matchingRoots.length === 1 ? matchingRoots[0]
           : (!matchingRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      const button = routeConflicts ? null : card?.querySelector('button.cancel-btn');
+      const primaryConflict = primaryRoots.some((root) => [...root.querySelectorAll('a.time[href*="memo_id="]')]
+        .filter((link) => link.closest('.normal') === root && !link.closest('.memo-card'))
+        .some((link) => { try { return new URL(link.href).searchParams.get('memo_id') !== id; } catch { return true; } }));
+      const cardMatches = card && originalLinks.some((link) => (link.closest('.normal') || link.closest('div.memo')) === card && !link.closest('.memo-card'));
+      const lifecycle = window.__learnXFlomoDetailLifecycle;
+      const clickBoundPanel = !routeMatches && originalLinks.length === 0 && primaryRoots.length === 1 &&
+        lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+      const button = routeConflicts || primaryConflict || (!routeMatches && !cardMatches && !clickBoundPanel) ? null : card?.querySelector('button.cancel-btn');
       if (!button) return false;
       button.click();
+      try { window.__learnXFlomoDetailLifecycle?.finish(); } catch {}
       return true;
     }, { id: longest.memoId, expectedBodySource, expectedVisibleBody });
     if (!canceled) {
@@ -1717,7 +1889,14 @@ try {
       const card = primaryRoots.length === 1 ? primaryRoots[0]
         : matchingRoots.length === 1 ? matchingRoots[0]
           : (!matchingRoots.length && roots.length === 1 ? roots[0] : (!originalLinks.length && routeMatches ? sheet : null));
-      return Boolean(!routeConflicts && (primaryRoots.length === 1 || originalLinks.length || routeMatches) && card && !card.querySelector('div.tiptap.ProseMirror'));
+      const primaryConflict = primaryRoots.some((root) => [...root.querySelectorAll('a.time[href*="memo_id="]')]
+        .filter((link) => link.closest('.normal') === root && !link.closest('.memo-card'))
+        .some((link) => { try { return new URL(link.href).searchParams.get('memo_id') !== id; } catch { return true; } }));
+      const cardMatches = card && originalLinks.some((link) => (link.closest('.normal') || link.closest('div.memo')) === card && !link.closest('.memo-card'));
+      const lifecycle = window.__learnXFlomoDetailLifecycle;
+      const clickBoundPanel = !routeMatches && originalLinks.length === 0 && primaryRoots.length === 1 &&
+        lifecycle?.clickObserved && lifecycle?.clickTargetMatches;
+      return Boolean(!routeConflicts && !primaryConflict && (routeMatches || cardMatches || clickBoundPanel) && card && !card.querySelector('div.tiptap.ProseMirror'));
     }, { id: longest.memoId, expectedBodySource, expectedVisibleBody }, { timeout: 10000 });
     if (!textMatches) throw new Error('detail-body-mismatch');
     detailVerification = { verified: true, memoId: longest.memoId, bodyLength: expectedVisibleBody.length,
@@ -1796,6 +1975,17 @@ try {
           hasCountLabel: Boolean(label),
           libraryCount: lines[1]?.trim() === '笔记' && Number.isInteger(count) ? count : null,
           memoCardCount: [...document.querySelectorAll('div.memo')].filter((card) => !card.querySelector('.input-box .tiptap, .input-box [contenteditable="true"]')).length,
+          ...(window.__learnXFlomoDetailLifecycle ? { click: (() => {
+            const lifecycle = window.__learnXFlomoDetailLifecycle;
+            lifecycle.finish();
+            return { observerInstalled: lifecycle.observerInstalled, clickObserved: lifecycle.clickObserved,
+              clickTargetMatches: lifecycle.clickTargetMatches, clickTrusted: lifecycle.clickTrusted, clickAtMs: lifecycle.clickAtMs,
+              sheetAdded: lifecycle.sheetAdded, sheetRemoved: lifecycle.sheetRemoved,
+              sheetVisibleObserved: lifecycle.sheetVisibleObserved, sheetHiddenAfterVisible: lifecycle.sheetHiddenAfterVisible,
+              sheetVisibilityMutationObserved: lifecycle.sheetVisibilityMutationObserved,
+              firstVisibleAtMs: lifecycle.firstVisibleAtMs, firstHiddenAfterVisibleAtMs: lifecycle.firstHiddenAfterVisibleAtMs,
+              firstVisibilityMutationAtMs: lifecycle.firstVisibilityMutationAtMs };
+          })() } : {}),
           loadingVisible: loading,
           emptyStateVisible: [...document.querySelectorAll('p,span,div')].some((item) => item.children.length === 0 && ["暂无笔记", "还没有笔记", "没有笔记"].includes((item.innerText || '').trim())),
           loginIndicator: Boolean(document.querySelector('input[type="password"],form[action*="login"],.login-form,[data-page*="login"]')),
@@ -1840,6 +2030,7 @@ try {
       }, detailTargetId);
     } catch {}
   }
+  if (detailClickDiagnostics) pageDiagnostics = { ...(pageDiagnostics || {}), click: { ...(pageDiagnostics?.click || {}), ...detailClickDiagnostics } };
   const taskOwnership = taskSpaceBound ? task.ownership : null;
   const taskSpaceId = taskSpaceBound && taskOwnership === 'agent' && Number.isSafeInteger(taskSpaceIdentity) ? taskSpaceIdentity : null;
   const taskSpaceName = taskSpaceBound && typeof task?.name === 'string' ? task.name : null;
