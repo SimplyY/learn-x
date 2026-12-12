@@ -348,6 +348,12 @@ test("confirmed target week with ready required inputs and verified empty source
   const readyFlomoPayload = await (await import("./collect-weekly-input.mjs")).collectWeeklyInput({ week, repoRoot: root, allowOversized: true });
   assert.deepEqual(await validateWeeklyProcessInputs({ week, repoRoot: root, payload: readyFlomoPayload }), []);
 
+  const minuteFlomo = await readFile(path.join(weekDir, "flomo.md"), "utf8");
+  await writeFile(path.join(weekDir, "flomo.md"), minuteFlomo.replace("## 2026-09-29 10:00", "## 2026-09-29 10:00:31"));
+  const secondsFlomoPayload = await (await import("./collect-weekly-input.mjs")).collectWeeklyInput({ week, repoRoot: root, allowOversized: true });
+  assert.deepEqual(await validateWeeklyProcessInputs({ week, repoRoot: root, payload: secondsFlomoPayload }), []);
+  await writeFile(path.join(weekDir, "flomo.md"), minuteFlomo);
+
   await writeFile(path.join(weekDir, "flomo.md"), (await readFile(path.join(weekDir, "flomo.md"), "utf8"))
     .replace("观察到 1 / 1；未枚举 0 条", "观察到 1 / 预期 2；未枚举 1 条（容差内，最多 10 条）"));
   await updateWeeklySourceStatus({ weekRoot: weekDir, week, source: "flomo", status: "ready", file: "flomo.md", count: 1,

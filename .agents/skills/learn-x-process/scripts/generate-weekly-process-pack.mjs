@@ -7,6 +7,7 @@ import { isoWeekRangeShanghai } from "../../learn-x-input/scripts/collect-weread
 import { countInputChars, inputSize, MAX_VOICE_WEEKLY_INPUT_CHARS, VOICE_TARGET_RETAINED_RATIO, VOICE_TARGET_RETAINED_RATIO_RANGE } from "../../learn-x-input/scripts/lib/input-limits.mjs";
 import { WEEKLY_SOURCE_CONFIG, compareWeeklySources, weeklySourceForFile, weeklySourceForId } from "../../learn-x-input/scripts/lib/weekly-source-config.mjs";
 import { MAX_ACCEPTED_MISSING_RECORDS } from "../../learn-x-input/scripts/lib/flomo-full-snapshot.mjs";
+import { readFlomoWeekBindingCandidate } from "./flomo-week-binding-candidate.mjs";
 import { defaultWeeklyReviewWeek, isoWeekRange, collectWeeklyInput } from "./collect-weekly-input.mjs";
 import { validateAiReview } from "./monthly-process-input.mjs";
 import { loadWeeklyPreparation, prepareWeeklyProcessInputs } from "./weekly-preprocessing.mjs";
@@ -99,6 +100,9 @@ export async function validateWeeklyProcessInputs({ week, repoRoot: root = repoR
     const file = byFile.get("flomo.md");
     if ((flomo.count ?? 0) < 1 || !file) flomoIssues.push("Flomo 标记 ready，但没有有效记录或 flomo.md");
     else await validateFlomoReady({ root, file, status: flomo, week: targetWeek, issues: flomoIssues });
+  } else if (flomo?.status === "empty" && flomo.count === 0 && String(flomo.summary || "").startsWith("官方导出快照 ")) {
+    if (byFile.has("flomo.md")) flomoIssues.push("Flomo 标记 empty，但旧文件仍在活动输入列表");
+    await validateOfficialExportFlomo({ root, status: flomo, week: targetWeek, issues: flomoIssues });
   } else if (!(flomo?.status === "empty" && flomo.count === 0 &&
     (hasTrustedEmptyScan(flomo.summary, targetWeek, "flomo") || hasAcceptedGapEmptyFlomoScan(flomo.summary, targetWeek)))) {
     flomoIssues.push(`Flomo flomo.md 必须采集成功（允许容差内缺口或有完整扫描证据的零条结果；当前 ${flomo?.status || "未登记"}）`);
@@ -190,6 +194,10 @@ function excludeUnverifiedSource(payload, source, file, reasons) {
 
 async function validateFlomoReady({ root, file, status, week, issues }) {
   const text = await readFile(path.join(root, file.path), "utf8");
+  if (String(status.summary || "").startsWith("官方导出快照 ")) {
+    await validateOfficialExportFlomo({ root, status, week, issues, markdown: text });
+    return;
+  }
   const range = expectedSourceRange(week, "flomo");
   if (!text.includes(`# Flomo 周输入｜${week}`)) issues.push(`Flomo 目标周标记缺失或不匹配（应为 ${week}）`);
   if (!text.includes(`- 采集范围：${range.start} 至 ${range.endExclusive}（不含结束时刻）`)
@@ -200,9 +208,18 @@ async function validateFlomoReady({ root, file, status, week, issues }) {
   const sidecarCount = Number(status.count);
   const pageCount = Number(text.match(/^- 分页：已完成（(\d+) 页）$/m)?.[1]);
   const summaryPages = Number(String(status.summary || "").match(/分页\s*(\d+)\s*页/)?.[1]);
-  const recordCount = (text.match(/^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/gm) || []).length;
+  const recordCount = (text.match(/^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?$/gm) || []).length;
   if (!Number.isInteger(sidecarCount) || fileCount !== sidecarCount || recordCount !== sidecarCount) issues.push("Flomo 文件记录数与来源状态侧车不一致");
   if (!Number.isInteger(pageCount) || pageCount < 1 || summaryPages !== pageCount) issues.push("Flomo 分页完整性与来源状态侧车不一致");
+}
+
+async function validateOfficialExportFlomo({ root, status, week, issues, markdown }) {
+  try {
+    await readFlomoWeekBindingCandidate({ repoRoot: root, week, status,
+      markdown: markdown == null ? null : Buffer.from(markdown, "utf8") });
+  } catch {
+    issues.push("Flomo 官方导出周输入与绑定快照、完整性证据或来源状态不一致");
+  }
 }
 
 async function validateVoiceReady({ text, status, week, issues }) {

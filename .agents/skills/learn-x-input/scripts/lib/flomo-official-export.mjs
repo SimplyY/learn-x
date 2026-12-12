@@ -150,7 +150,8 @@ export function assertCompleteFlomoExportSnapshot(snapshot) {
   const ids = new Set();
   for (const record of snapshot.records) {
     if (!UUID.test(record?.localId || "") || ids.has(record.localId) ||
-        !["new", "matched", "ambiguous"].includes(record.identityStatus) || typeof record.body !== "string" ||
+        !["new", "ambiguous"].includes(record.identityStatus) || record.historyUsable === true || typeof record.body !== "string" ||
+        Object.hasOwn(record, "memoId") || Object.hasOwn(record, "url") ||
         record.bodyHash !== flomoBodyHash(record.body) || !Array.isArray(record.tags) || record.tags.some((tag) => typeof tag !== "string") ||
         typeof record.mediaOmitted !== "boolean" || record.pinState !== "unknown") throw new Error("flomo-export-record-invalid");
     ids.add(record.localId);
@@ -158,7 +159,9 @@ export function assertCompleteFlomoExportSnapshot(snapshot) {
     if (record.createdAt !== parsed.createdAt || date(record.createdAt) > captured) throw new Error("flomo-export-record-time-invalid");
   }
   if (receipt.recordsSha256 !== parsedRecordsHash(snapshot.records)) throw new Error("flomo-export-record-binding-invalid");
-  verifiedFlomoExportPinnedIds(snapshot);
+  // Coverage and pin knowledge are separate. Consumers that exclude pinned
+  // notes must call verifiedFlomoExportPinnedIds before publishing.
+  if (evidence?.pin !== undefined && evidence.pin !== null) verifiedFlomoExportPinnedIds(snapshot);
   if (snapshot.records.length) {
     if (fidelity?.kind !== "independent-longest-body-v1" || fidelity.verified !== true || fidelity.identityBound !== true ||
         !Number.isInteger(fidelity.recordIndex) || fidelity.recordIndex < 0 || fidelity.recordIndex >= snapshot.records.length) throw new Error("flomo-export-body-unproven");

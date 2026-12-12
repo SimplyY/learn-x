@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { assertCompleteFlomoExportSnapshot, parseOfficialFlomoHtml } from "./lib/flomo-official-export.mjs";
+import { buildOfficialExportWeek } from "./collect-flomo-export-week.mjs";
 import { exportFixture } from "./flomo-official-export.fixture.mjs";
 
 const memo = (body, time = "2026-12-06 16:04:27") => `<div class="memo" data-tags='["sample"]'><div class="time">${time}</div><div class="content">${body}</div><div class="files"></div></div>`;
@@ -36,6 +37,35 @@ test("accepts a fully bound synthetic evidence fixture without pretending it is 
   assert.equal(assertCompleteFlomoExportSnapshot(snapshot), snapshot);
   assert.equal(snapshot.sourceMode, "flomo-official-export");
   assert.equal("termination" in snapshot, false);
+});
+
+test("unknown pin state does not invalidate coverage but prevents weekly publication", () => {
+  const snapshot = structuredClone(exportFixture());
+  delete snapshot.exportEvidence.pin;
+  assert.equal(assertCompleteFlomoExportSnapshot(snapshot), snapshot);
+  assert.ok(snapshot.records.every((record) => record.pinState === "unknown"));
+  assert.throws(() => buildOfficialExportWeek(snapshot, { week: "2026-W48" }), /flomo-export-pin-unproven/);
+  snapshot.exportEvidence.pin = { complete: false };
+  assert.throws(() => assertCompleteFlomoExportSnapshot(snapshot), /flomo-export-pin-unproven/);
+});
+
+test("does not accept fabricated native identity fields in export records", () => {
+  for (const field of ["memoId", "url"]) {
+    const snapshot = structuredClone(exportFixture());
+    snapshot.records[0][field] = "synthetic";
+    assert.throws(() => assertCompleteFlomoExportSnapshot(snapshot), /flomo-export-record-invalid/);
+  }
+});
+
+test("does not assert historical identity without a verified ledger", () => {
+  for (const mutate of [
+    (record) => { record.identityStatus = "matched"; },
+    (record) => { record.historyUsable = true; },
+  ]) {
+    const snapshot = structuredClone(exportFixture());
+    mutate(snapshot.records[0]);
+    assert.throws(() => assertCompleteFlomoExportSnapshot(snapshot), /flomo-export-record-invalid/);
+  }
 });
 
 test("equal counts alone cannot prove coverage or unchanged source", () => {
